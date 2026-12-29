@@ -161,6 +161,15 @@ hits = hub.find(textContains="Sign in", clickableOnly=True)
 print(hub.shell("getprop ro.product.model")["stdout"])
 ```
 
+## What's new in v0.2
+
+- **Find-and-tap in one call:** `click_text`, `click_desc`, `click_id`, plus auto-scrolling `scroll_to_text` and server-side `wait_until` polling — no more agent-side find→tap coordinate plumbing.
+- **Richer gestures:** `pinch` (zoom) and `drag` (hold-then-move) alongside `tap`/`swipe`.
+- **Relative coordinates:** `rel:true` with `x`/`y` as 0..1 fractions, or explicit `xRel`/`yRel` — scripts survive rotation/screen-size changes.
+- **Observability:** `GET /history` request timeline, `GET /health` gains `requests`/`errors`/`avgMs` counters, and `GET /screenshot` returns PNG-as-base64 JSON (`409` when unavailable).
+- **Python client + CLI** gain matching helpers/subcommands (`click-text`, `click-id`, `scroll-to-text`, `wait-until`, `history`, `screenshot`, `pinch`, `drag`); `batch_open`/`batch_close` remain documented stubs — use `/batch`.
+- Details: [docs/API.md](docs/API.md#v02-additions). Roadmap ideas: [docs/BRAINSTORM.md](docs/BRAINSTORM.md).
+
 ## API summary
 
 | Method & path | Purpose |

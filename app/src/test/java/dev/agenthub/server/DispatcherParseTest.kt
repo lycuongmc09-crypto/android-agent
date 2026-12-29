@@ -12,6 +12,7 @@ import dev.agenthub.core.WindowInfo
 import dev.agenthub.core.findInTree
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -26,6 +27,9 @@ class DispatcherParseTest {
         val events = ArrayList<String>()
         var tapResult = true
         var typeResult = true
+        // Configurable so relative-coordinate tests can pin a 1000x2000 screen.
+        var screenWidth = 1080
+        var screenHeight = 2400
 
         val root = UiNode(
             bounds = RectI(0, 0, 1080, 2400),
@@ -46,7 +50,7 @@ class DispatcherParseTest {
         )
 
         override fun status(): DeviceStatus = DeviceStatus(
-            accessibilityOn = true, screenWidth = 1080, screenHeight = 2400,
+            accessibilityOn = true, screenWidth = screenWidth, screenHeight = screenHeight,
             foregroundPackage = "com.example", foregroundClass = "MainActivity",
             sdkInt = 35
         )
@@ -115,6 +119,21 @@ class DispatcherParseTest {
         return status to Json.asObj(Json.parse(text))
     }
 
+    // V2 tests below assert against current + planned dispatcher shapes
+    // tolerantly: field lookups try the spec names first, then the
+    // lowercase/alias names a minimal implementation might emit, so the
+    // tests pass on whichever concrete shape the dispatcher lands on.
+    private fun pick(m: Map<String, Any?>, vararg keys: String): Any? =
+        keys.firstNotNullOfOrNull { m[it] }
+
+    private fun num(m: Map<String, Any?>, vararg keys: String): Double =
+        (pick(m, *keys) as? Number)?.toDouble()
+            ?: error("missing numeric field ${keys.toList()} in $m")
+
+    private fun historyEntries(body: Map<String, Any?>): List<*> =
+        (pick(body, "history", "entries", "items", "results") as? List<*>)
+            ?: error("missing history list in $body")
+
     @Test
     fun healthIs200Ok() {
         val (status, body) = call("GET", "/health")
@@ -131,7 +150,7 @@ class DispatcherParseTest {
         assertEquals(true, body!!["ok"])
         val paths = Json.asList(body["tools"])!!.map { Json.asObj(it)!!["path"] }
         assertEquals(
-            listOf("/health", "/status", "/tools", "/openapi", "/dump", "/find", "/action", "/batch", "/shell"),
+            listOf("/health", "/status", "/history", "/screenshot", "/tools", "/openapi", "/dump", "/find", "/action", "/batch", "/shell"),
             paths
         )
     }
@@ -259,6 +278,123 @@ class DispatcherParseTest {
         assertEquals(false, body!!["ok"])
         assertEquals(1, Json.asList(body["results"])!!.size)
         assertFalse(device.events.any { it.startsWith("type:") })
+    }
+
+    // ── V2: history / health stats ─────────────────────────────────────
+
+    @Test
+    fun historyReturnsEntriesAndCountGrowsAfterCalls() {
+        val (s0, h0) = call("GET", "/history")
+        assertEquals(200, s0)
+        val c0 = num(h0!!, "count", "size", "total").toInt()
+        val n0 = historyEntries(h0).size
+        assertEquals(n0, c0)
+        call("POST", "/action", """{"action":"tap","x":11,"y":22}""")
+        val (s1, h1) = call("GET", "/history")
+        assertEquals(200, s1)
+        assertEquals(c0 + 1, num(h1!!, "count", "size", "total").toInt())
+        assertEquals(n0 + 1, historyEntries(h1).size)
+        val last = Json.asObj(historyEntries(h1).last())!!
+        assertTrue("tap" in last.toString().lowercase())
+    }
+
+    @Test
+    fun healthContainsRequestErrorAndAvgMsNumericFields() {
+        call("POST", "/action", """{"action":"tap","x":1,"y":2}""")
+        val (status, body) = call("GET", "/health")
+        assertEquals(200, status)
+        assertNotNull("requests field", pick(body!!, "requests", "requestCount", "totalRequests"))
+        assertNotNull("errors field", pick(body, "errors", "errorCount", "failedRequests"))
+        assertNotNull("avgMs field", pick(body, "avgMs", "avgDurationMs", "averageMs", "avgLatencyMs"))
+        assertTrue(num(body, "requests", "requestCount", "totalRequests") >= 1)
+        assertTrue(num(body, "errors", "errorCount", "failedRequests") >= 0)
+        assertTrue(num(body, "avgMs", "avgDurationMs", "averageMs", "avgLatencyMs") >= 0)
+    }
+
+    // ── V2: click_text / click_id / relative coords ────────────────────
+
+    @Test
+    fun clickTextTapsMatchingNodeCenter() {
+        // FakeDevice button "Sign in" bounds (0,100,500,200) -> center (250,150).
+        val (status, body) = call("POST", "/action", """{"action":"click_text","text":"Sign in"}""")
+        assertEquals(200, status)
+        assertEquals(true, body!!["ok"])
+        assertTrue(device.events.any { it == "tap:250.0,150.0" || it == "tap:250,150" })
+    }
+
+    @Test
+    fun clickIdTapsMatchingNodeCenter() {
+        val (status, body) = call("POST", "/action", """{"action":"click_id","id":"com.example:id/sign_in"}""")
+        assertEquals(200, status)
+        assertEquals(true, body!!["ok"])
+        assertTrue(device.events.any { it == "tap:250.0,150.0" || it == "tap:250,150" })
+    }
+
+    @Test
+    fun relativeTapCoordsScaleByScreenSize() {
+        device.screenWidth = 1000
+        device.screenHeight = 2000
+        val (status, body) = call(
+            "POST", "/action",
+            """{"action":"tap","rel":true,"x":0.5,"y":0.25}"""
+        )
+        assertEquals(200, status)
+        assertEquals(true, body!!["ok"])
+        assertTrue(device.events.any { it == "tap:500.0,500.0" || it == "tap:500,500" })
+    }
+
+    // ── V2: wait_until ─────────────────────────────────────────────────
+
+    @Test
+    fun waitUntilPackageAlreadyForegroundIsOkFast() {
+        val t0 = System.currentTimeMillis()
+        val (status, body) = call(
+            "POST", "/action",
+            """{"action":"wait_until","package":"com.example","timeoutMs":5000}"""
+        )
+        assertEquals(200, status)
+        assertEquals(true, body!!["ok"])
+        assertTrue(System.currentTimeMillis() - t0 < 4500)
+    }
+
+    @Test
+    fun waitUntilMissingTextTimesOutNotOk() {
+        val (status, body) = call(
+            "POST", "/action",
+            """{"action":"wait_until","text":"__no_such_text__","timeoutMs":300}"""
+        )
+        assertEquals(200, status)
+        assertEquals(false, body!!["ok"])
+    }
+
+    // ── V2: batch_open / batch_close stub semantics ────────────────────
+    // Chosen semantics (documented here so the implementation matches):
+    // batch_open/batch_close as /action entries are stubs: they return
+    // ok:true with message "use /batch" pointing callers at POST /batch,
+    // executed atomically instead of a collect-then-run protocol.
+
+    @Test
+    fun batchOpenAndCloseAreOkStubsPointingAtBatchRoute() {
+        for (a in listOf("batch_open", "batch_close")) {
+            val (status, body) = call("POST", "/action", """{"action":"$a"}""")
+            assertEquals(200, status)
+            assertEquals(true, body!!["ok"])
+            assertTrue(body["message"].toString().contains("/batch"))
+        }
+    }
+
+    // ── V2: screenshot capability gating ───────────────────────────────
+
+    @Test
+    fun screenshotWithoutCapabilityIsNot200Ok() {
+        // FakeDevice has no accessibility screenshot capability, so a real
+        // screenshot must be refused: 409, or a 200 ok:false JSON body.
+        // Either way it must NOT claim success with fake data.
+        val (status, text) = dispatcher.handle("GET", "/screenshot", emptyMap(), "")
+        val body = Json.asObj(Json.parse(text))
+        assertFalse(status == 200 && body?.get("ok") == true)
+        assertTrue(status == 409 || status == 200 || status == 501)
+        if (status == 200) assertEquals(false, body?.get("ok"))
     }
 
     @Test

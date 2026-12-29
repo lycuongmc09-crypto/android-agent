@@ -237,6 +237,17 @@ class ModelsTest {
     }
 
     @Test
+    fun findReturnsNodeWhoseBoundsCenterIsTheTapPoint() {
+        // The first find() hit's bounds center is exactly where a
+        // click_text dispatcher would tap: signIn (10,10,400,60) -> (205,35).
+        val hit = findInTree(root, FindQuery(text = "Sign in", clickableOnly = true)).first()
+        assertEquals(signIn, hit)
+        assertEquals(205, hit.bounds.centerX())
+        assertEquals(35, hit.bounds.centerY())
+        assertEquals(205 to 35, hit.bounds.centerX() to hit.bounds.centerY())
+    }
+
+    @Test
     fun remoteActionEnumCoversContract() {
         // Guards against accidental renames of the frozen enum values.
         assertEquals(

@@ -2,6 +2,7 @@ package dev.agenthub.core
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.GestureDescription
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
@@ -407,13 +408,61 @@ class AgentAccessibilityService : AccessibilityService(), DeviceFacade {
 
     // ── Launch ──────────────────────────────────────────────────────────────
 
+    @Suppress("DEPRECATION")
     override fun launch(packageName: String): Boolean {
         if (packageName.isBlank()) return false
-        val intent = try {
-            packageManager.getLaunchIntentForPackage(packageName)
+        val pm = packageManager
+        val launchIntent = try {
+            pm.getLaunchIntentForPackage(packageName)
         } catch (_: Exception) {
             null
-        } ?: return false
+        }
+        if (launchIntent != null) {
+            return tryStartActivity(launchIntent)
+        }
+        val mainLauncher = Intent(Intent.ACTION_MAIN)
+            .setPackage(packageName)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+        val resolved = try {
+            pm.queryIntentActivities(mainLauncher, 0)
+        } catch (_: Exception) {
+            null
+        }
+        val firstResolved = resolved?.firstOrNull()
+        if (firstResolved != null) {
+            val component = try {
+                firstResolved.activityInfo?.componentName
+            } catch (_: Exception) {
+                null
+            }
+            if (component != null) {
+                val explicit = Intent(Intent.ACTION_MAIN)
+                    .setComponent(component)
+                    .addCategory(Intent.CATEGORY_LAUNCHER)
+                if (tryStartActivity(explicit)) return true
+            }
+            if (tryStartActivity(mainLauncher)) return true
+        }
+        val info = try {
+            pm.getPackageInfo(packageName, android.content.pm.PackageManager.GET_ACTIVITIES)
+        } catch (_: Exception) {
+            null
+        }
+        val activities = info?.activities
+        if (!activities.isNullOrEmpty()) {
+            for (activity in activities) {
+                val componentName = activity?.name ?: continue
+                val component = ComponentName(packageName, componentName)
+                val explicit = Intent(Intent.ACTION_MAIN)
+                    .setComponent(component)
+                    .addCategory(Intent.CATEGORY_LAUNCHER)
+                if (tryStartActivity(explicit)) return true
+            }
+        }
+        return false
+    }
+
+    private fun tryStartActivity(intent: Intent): Boolean {
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         return try {
             startActivity(intent)
@@ -421,5 +470,225 @@ class AgentAccessibilityService : AccessibilityService(), DeviceFacade {
         } catch (_: Exception) {
             false
         }
+    }
+
+    fun clickNode(query: FindQuery): Boolean {
+        val root = dumpTree().nodes.firstOrNull() ?: return false
+        val matches = collectWithAncestor(root, query)
+        if (matches.isEmpty()) return false
+        val target = matches.firstOrNull { it.node.clickable || it.ancestorClickable }?.node
+            ?: matches.first().node
+        if (target.bounds.isEmpty()) return false
+        val cx = target.bounds.centerX().toFloat()
+        val cy = target.bounds.centerY().toFloat()
+        return tap(cx, cy)
+    }
+
+    fun scrollNode(query: FindQuery, forward: Boolean = true, steps: Int = 1): Boolean {
+        if (Build.VERSION.SDK_INT < 21) return false
+        val action = if (forward) {
+            AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+        } else {
+            AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
+        }
+        if (steps <= 0) return false
+        val candidates = ArrayList<AccessibilityNodeInfo>()
+        val root = try {
+            activeRoot()
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        val target = findScrollable(root, query, candidates)
+        var ok = false
+        try {
+            if (target != null) {
+                var i = 0
+                while (i < steps) {
+                    ok = try {
+                        target.performAction(action) || ok
+                    } catch (_: Exception) {
+                        ok
+                    }
+                    i++
+                }
+            }
+        } finally {
+            for (node in candidates) {
+                if (node === root) continue
+                try {
+                    node.recycle()
+                } catch (_: Exception) {
+                }
+            }
+            try {
+                root.recycle()
+            } catch (_: Exception) {
+            }
+        }
+        return ok
+    }
+
+    fun scrollToText(text: String, maxSwipes: Int = 8): Boolean {
+        if (text.isBlank()) return false
+        val query = FindQuery(textContains = text)
+        for (attempt in 0..maxSwipes) {
+            val found = try {
+                find(query).isNotEmpty()
+            } catch (_: Exception) {
+                false
+            }
+            if (found) return true
+            if (attempt >= maxSwipes) break
+            val metrics = resources.displayMetrics
+            val cx = metrics.widthPixels / 2f
+            val fromY = metrics.heightPixels * 0.8f
+            val toY = metrics.heightPixels * 0.2f
+            if (!swipe(cx, fromY, cx, toY, 300L)) return false
+        }
+        return false
+    }
+
+    fun pinch(cx: Float, cy: Float, scale: Float, durationMs: Long = 300L): Boolean {
+        if (scale.isNaN() || scale.isInfinite() || scale <= 0f || scale == 1f) return false
+        val dur = durationMs.coerceIn(50L, 10_000L)
+        val halfStart = 50f
+        val delta = 100f * kotlin.math.abs(scale - 1f)
+        val halfEnd = if (scale > 1f) halfStart + delta else (halfStart - delta).coerceAtLeast(1f)
+        val leftEnd = Path().apply {
+            moveTo(cx - halfStart, cy)
+            lineTo(cx - halfEnd, cy)
+        }
+        val rightEnd = Path().apply {
+            moveTo(cx + halfStart, cy)
+            lineTo(cx + halfEnd, cy)
+        }
+        val strokes = listOf(
+            GestureDescription.StrokeDescription(leftEnd, 0L, dur, true),
+            GestureDescription.StrokeDescription(rightEnd, 0L, dur, true)
+        )
+        return dispatchStrokes(strokes, maxOf(GESTURE_TIMEOUT_MS, dur + GESTURE_TIMEOUT_MS))
+    }
+
+    fun drag(x1: Float, y1: Float, x2: Float, y2: Float, holdMs: Long = 600L, moveMs: Long = 400L): Boolean {
+        val hold = holdMs.coerceIn(0L, 10_000L)
+        val move = moveMs.coerceIn(50L, 10_000L)
+        val total = (hold + move).coerceIn(50L, 20_000L)
+        val path = Path().apply {
+            moveTo(x1, y1)
+            lineTo(x2, y2)
+        }
+        val strokes = listOf(GestureDescription.StrokeDescription(path, 0L, total, false))
+        return dispatchStrokes(strokes, maxOf(GESTURE_TIMEOUT_MS, total + GESTURE_TIMEOUT_MS))
+    }
+
+    fun waitUntilText(text: String, timeoutMs: Long, pollMs: Long = 200L): Boolean {
+        if (text.isBlank()) return false
+        val deadline = SystemClock.uptimeMillis() + timeoutMs.coerceAtLeast(0L)
+        val query = FindQuery(textContains = text)
+        while (true) {
+            val found = try {
+                find(query).isNotEmpty()
+            } catch (_: Exception) {
+                false
+            }
+            if (found) return true
+            val now = SystemClock.uptimeMillis()
+            if (now >= deadline) return false
+            val sleepMs = minOf(pollMs.coerceAtLeast(1L), deadline - now)
+            if (sleepMs <= 0L) return false
+            try {
+                Thread.sleep(sleepMs)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+    }
+
+    fun waitUntilPackage(pkg: String, timeoutMs: Long, pollMs: Long = 200L): Boolean {
+        if (pkg.isBlank()) return false
+        val deadline = SystemClock.uptimeMillis() + timeoutMs.coerceAtLeast(0L)
+        while (true) {
+            val current = try {
+                status().foregroundPackage
+            } catch (_: Exception) {
+                ""
+            }
+            if (current == pkg) return true
+            val now = SystemClock.uptimeMillis()
+            if (now >= deadline) return false
+            val sleepMs = minOf(pollMs.coerceAtLeast(1L), deadline - now)
+            if (sleepMs <= 0L) return false
+            try {
+                Thread.sleep(sleepMs)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                return false
+            }
+        }
+    }
+
+    private data class MatchWithAncestor(val node: UiNode, val ancestorClickable: Boolean)
+
+    private fun collectWithAncestor(root: UiNode, query: FindQuery): List<MatchWithAncestor> {
+        val max = query.maxResults.coerceIn(1, Limits.MAX_FIND_RESULTS)
+        val out = ArrayList<MatchWithAncestor>()
+        fun walk(n: UiNode, parentClickable: Boolean, depth: Int) {
+            if (out.size >= max || depth > MAX_DEPTH) return
+            if (matchesQuery(n, query, parentClickable)) {
+                out.add(MatchWithAncestor(n, parentClickable))
+                if (out.size >= max) return
+            }
+            val pc = parentClickable || n.clickable
+            for (c in n.children) walk(c, pc, depth + 1)
+        }
+        walk(root, false, 0)
+        return out
+    }
+
+    private fun findScrollable(
+        node: AccessibilityNodeInfo,
+        query: FindQuery,
+        visited: MutableList<AccessibilityNodeInfo>,
+        parentClickable: Boolean = false,
+        depth: Int = 0
+    ): AccessibilityNodeInfo? {
+        visited.add(node)
+        if (depth > MAX_DEPTH || visited.size > MAX_NODES) return null
+        val nodeText = node.text?.toString() ?: ""
+        val nodeDesc = node.contentDescription?.toString() ?: ""
+        val nodeId = node.viewIdResourceName ?: ""
+        val nodeClass = node.className?.toString() ?: ""
+        val asUi = UiNode(
+            bounds = RectI(0, 0, 0, 0),
+            text = nodeText,
+            contentDesc = nodeDesc,
+            resourceId = nodeId,
+            className = nodeClass,
+            clickable = node.isClickable,
+            scrollable = node.isScrollable
+        )
+        val queryEmpty = query.text == null && query.textContains == null &&
+            query.contentDesc == null && query.contentDescContains == null &&
+            query.resourceId == null && query.resourceIdContains == null &&
+            query.classNameContains == null && !query.clickableOnly
+        val matches = if (queryEmpty) true else matchesQuery(asUi, query, parentClickable)
+        if (node.isScrollable && matches) return node
+        val childParentClickable = parentClickable || node.isClickable
+        val count = try {
+            node.childCount
+        } catch (_: Exception) {
+            0
+        }
+        for (i in 0 until count) {
+            val child = try {
+                node.getChild(i)
+            } catch (_: Exception) {
+                null
+            } ?: continue
+            val found = findScrollable(child, query, visited, childParentClickable, depth + 1)
+            if (found != null) return found
+        }
+        return null
     }
 }

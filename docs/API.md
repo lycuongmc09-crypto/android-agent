@@ -26,6 +26,8 @@ machine-readable version at `GET /tools` and `GET /openapi`.
 | POST | `/action` | Execute a single action |
 | POST | `/batch` | Execute several actions sequentially |
 | POST | `/shell` | Run a shell command |
+| GET | `/history` | Recent request timeline (v0.2) |
+| GET | `/screenshot` | PNG screenshot as base64 JSON (v0.2) |
 
 Paths are normalized before routing: a missing leading `/` is added,
 trailing `/` is stripped, and any `?query` suffix is ignored. An unknown
@@ -365,3 +367,118 @@ hub.batch([{"action": "wait", "waitMs": 100}, {"action": "tap", "x": 1, "y": 2}]
 CLI: `python tools/agenthub.py [--base URL] <command> …` with commands
 `health|status|tools|dump|find|action|batch|shell|tap|swipe|type|key|launch|wait`;
 prints the JSON response, exits `1` on `ok:false` or HTTP errors.
+
+## v0.2 additions
+
+> **Status:** this section is the v0.2 contract. The Python client in
+> `tools/agenthub.py` already sends exactly these fields (and the CLI exposes
+> matching subcommands). Where a server was still v0.1 at the time of writing,
+> the note says so explicitly — clients must check the **version string in
+> `GET /health` / `GET /openapi`** (`info.version`) rather than trusting this
+> document alone. v0.1 servers answer `404` for `/history` and `/screenshot`,
+> and `200 {"ok":false,"message":"unsupported action: …"}` for the new actions
+> below (the old stub behaviour); `GET /health` on v0.1 has no stats fields.
+
+### Timeline / history — `GET /history`
+
+```json
+→ GET /history
+← 200 {"ok":true,"entries":[
+  {"seq":42,"ts":1730000000000,"method":"POST","path":"/action",
+   "action":"TAP","status":200,"ok":true,"durationMs":12,"error":null}
+]}
+```
+
+- One entry per handled request (newest last), capped server-side (ring
+  buffer; see Limits). `seq` is monotonic across the server lifetime;
+  `ts` is epoch ms; `error` is `null` on success.
+- Unknown/`404`-style paths are not recorded (verify against your server's
+  `/tools`); matching is on the **normalized** path (no query string).
+
+### `/health` extra stats fields
+
+v0.2 `GET /health` adds counters (additive — old fields unchanged):
+
+```json
+← 200 {"ok":true,"service":"agenthub","version":"0.2.0","uptimeMs":12345,
+        "port":8712,"requests":128,"errors":3,"avgMs":9.4}
+```
+
+| Field | Type | Meaning |
+|---|---|---|
+| `requests` | int | Total handled requests since start (all routes incl. `/health` itself — read *after* the reply or subtract 1) |
+| `errors` | int | Requests answered with HTTP status ≥ 400 (action-level `ok:false` on HTTP 200 does **not** count) |
+| `avgMs` | number | Mean handler duration in ms across `requests` (0 before the first request) |
+
+v0.1 servers omit all three — treat absence as v0.1.
+
+### New actions (`POST /action`, also usable inside `/batch`)
+
+All return the standard `ActionResult` on HTTP 200; device-required ones 409
+when Accessibility is off.
+
+| Wire action | Enum | Fields sent by client | Semantics |
+|---|---|---|---|
+| `click_text` | `CLICK_TEXT` | `text` | Find first node whose text **equals** `text` (case-insensitive, `clickableOnly` semantics: a clickable ancestor's center is tapped), tap its `cx,cy`. `{"action":"click_text","text":"Sign in"}`. No match → `ok:false` `message:"not found: …"`, `data.count="0"`. |
+| `click_desc` | `CLICK_DESC` | `contentDesc` | Same, matching `contentDesc` equality. `{"action":"click_desc","contentDesc":"Sign in button"}`. |
+| `click_id` | `CLICK_ID` | `resourceId` | Same, matching `resourceId` **exact** equality. `{"action":"click_id","resourceId":"com.example:id/sign_in"}`. Note: v0.1 `RemoteAction` has no `CLICK_ID` member — a v0.2 server must add it (and map `resourceId`/`id`); on v0.1 this is `400 unknown action`. |
+| `scroll_node` | `SCROLL_NODE` | `x,y` (center of target) or find fields* | Scroll the scrollable node at/near the point (or first scrollable node matching the supplied find fields) by one page. *v0.2 field set: `{"action":"scroll_node","x":540,"y":1200}` suffices; `direction:"up"\|"down"` optional, default `down`. |
+| `scroll_to_text` | `SCROLL_TO_TEXT` | `text`, `maxSwipes` (default 8) | Repeatedly swipe-up the first scrollable container (re-find after each swipe) until a node with text exactly `text` (case-insensitive) becomes visible or `maxSwipes` is exhausted; then tap it if clickable. `data.swipes` = swipes used. No scrollable / not found → `ok:false` with `data.swipes`. |
+| `wait_until` | `WAIT_UNTIL` | `text`?, `packageName`?, `timeoutMs` (default 5000) | Poll `/find`-equivalent every ~100 ms until (`text` node exists) AND/OR (`foregroundPackage == packageName`); at least one condition required. Success → `ok:true`, `data.waitedMs`; timeout → `ok:false`, `message:"timeout waiting for …"`. Client sends only fields that are set. |
+| `pinch` | `PINCH` | `x`, `y`, `scale` | Two-pointer pinch centred at `(x,y)`; `scale>1` zooms in, `<1` zooms out (clamped server-side to 0.25..4). Implemented as one dispatched multi-touch gesture (both pointers move symmetrically). |
+| `drag` | `DRAG` | `x`,`y`,`x2`,`y2`, `durationMs`? | Like `swipe` but the accessibility gesture holds the start point briefly and uses a path with eased acceleration (drag-and-drop friendly). Client sends canonical `x/y/x2/y2` (not `x1/toX`). |
+| `screenshot` | `SCREENSHOT` | — (see `GET /screenshot` for the image) | Action form: returns `ok:true` + `data:{width,height,format}` metadata only (no bytes in `ActionResult.data`, which is string-valued). Use `GET /screenshot` for pixels. |
+
+Python client: `hub.click_text("Sign in")`, `hub.click_id("com.example:id/btn")`,
+`hub.click_desc("OK")`, `hub.scroll_to_text("Settings", max_swipes=8)`,
+`hub.wait_until(text="Home", package="com.example", timeout_ms=5000)`,
+`hub.pinch(540, 1200, 2.0)`, `hub.drag(100, 100, 100, 800, duration_ms=600)`,
+`hub.screenshot()` (dict), `hub.history()`.
+
+CLI: `click-text`, `click-id`, `scroll-to-text`, `wait-until`, `history`,
+`screenshot` (prints **truncated** JSON — long base64 values are elided),
+`pinch`, `drag`.
+
+### Relative coordinates
+
+Tap/swipe/drag/pinch coordinates may be given relative to the screen size:
+
+- `{"action":"tap","x":0.5,"y":0.25,"rel":true}` — `x`/`y` are fractions of
+  screen width/height (0..1), resolved server-side against the current
+  `screenWidth`/`screenHeight` from `/status`.
+- …or explicitly: `{"action":"tap","xRel":0.5,"yRel":0.75}` — `rel` implied;
+  `xRel`/`yRel` are the fractions and `x`/`y` are ignored for that axis.
+- Applies to `tap`, `long_press`, `double_tap`, `swipe`, `drag`, `pinch`
+  (both endpoints). Absolute integer pixels remain the default and are
+  unchanged. Fractions outside 0..1 are clamped server-side.
+
+### `GET /screenshot`
+
+```json
+→ GET /screenshot
+← 200 {"ok":true,"format":"png","width":1080,"height":2400,
+        "bytes":123456,"base64":"iVBORw0KGgo…"}
+```
+
+- `base64` is standard-alphabet Base64 of the PNG bytes (no data-URI prefix);
+  `bytes` is the decoded size. Payloads are capped at
+  `Limits.MAX_SCREENSHOT_BYTES` (8 MiB).
+- **409** `{"ok":false,"error":"screenshot unavailable"}` when capture is not
+  possible (no Accessibility service bound, API < 30 `takeScreenshot` test,
+  or a `FLAG_SECURE` window) — never an empty-string `base64` with `ok:true`.
+- v0.1 servers: `404 not found: GET /screenshot` (path does not exist yet).
+
+### `batch_open` / `batch_close` — current behaviour (stub)
+
+v0.2 keeps these as **stubs**: both actions are recognized (`RemoteAction`
+members) but not executed. Concretely, on `POST /action`
+(`{"action":"batch_open"}`) the server returns HTTP 200:
+
+```json
+← 200 {"ok":false,"action":"BATCH_OPEN","message":"unsupported action: BATCH_OPEN","durationMs":0}
+```
+
+(`BATCH_CLOSE` analogously.) They do **not** open a transactional batch, buffer
+actions, or change state; no request can wait "inside" an open batch. Use
+`POST /batch` for multi-action flows today. A future v0.3 may give
+`batch_open`/`batch_close` real session semantics (see `docs/BRAINSTORM.md`).

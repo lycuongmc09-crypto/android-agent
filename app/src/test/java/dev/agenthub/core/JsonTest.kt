@@ -94,6 +94,13 @@ class JsonTest {
     }
 
     @Test
+    fun parseSingleQuotedObjectWithTrailingComma() {
+        val m = Json.asObj(Json.parse("{'action':'tap','x':7,}"))!!
+        assertEquals("tap", m["action"])
+        assertEquals(7, Json.asInt(m["x"]))
+    }
+
+    @Test
     fun parseEmptyContainers() {
         assertTrue(Json.asObj(Json.parse("{}"))!!.isEmpty())
         assertTrue(Json.asList(Json.parse("[ ]"))!!.isEmpty())

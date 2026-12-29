@@ -2,11 +2,18 @@ package dev.agenthub.ui
 
 import android.Manifest
 import android.app.Activity
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Typeface
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
+import android.os.SystemClock
 import android.provider.Settings
 import android.view.Gravity
 import android.view.View
@@ -16,6 +23,7 @@ import android.widget.LinearLayout
 import android.widget.TextView
 import android.widget.Toast
 import dev.agenthub.core.AgentAccessibilityService
+import java.util.Locale
 import dev.agenthub.server.AgentHubService
 import rikka.shizuku.Shizuku
 
@@ -24,6 +32,20 @@ class MainActivity : Activity() {
 
     private lateinit var statusView: TextView
     private lateinit var toggleButton: Button
+
+    private val refreshHandler = Handler(Looper.getMainLooper())
+
+    private val refreshRunnable = object : Runnable {
+        override fun run() {
+            refreshStatus()
+            refreshHandler.postDelayed(this, REFRESH_INTERVAL_MS)
+        }
+    }
+
+    // (server instance, elapsedRealtime at first observation); resets when the
+    // service recreates its HttpServer so uptime never goes negative.
+    private var observedServer: Any? = null
+    private var serverFirstSeenAtMs: Long = 0L
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -34,6 +56,13 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         refreshStatus()
+        refreshHandler.removeCallbacks(refreshRunnable)
+        refreshHandler.postDelayed(refreshRunnable, REFRESH_INTERVAL_MS)
+    }
+
+    override fun onPause() {
+        refreshHandler.removeCallbacks(refreshRunnable)
+        super.onPause()
     }
 
     private fun buildUi(): View {
@@ -73,6 +102,14 @@ class MainActivity : Activity() {
         }
         root.addView(toggleButton, blockLp())
 
+        root.addView(button("Battery optimisation: Unrestricted") {
+            openBatteryOptimizationSettings()
+        }, blockLp())
+
+        root.addView(button("Copy curl examples") {
+            copyCurlExamples()
+        }, blockLp())
+
         val instructions = TextView(this).apply {
             textSize = 13f
             setPadding(0, dp(16), 0, 0)
@@ -99,7 +136,35 @@ class MainActivity : Activity() {
         } catch (t: Throwable) {
             false
         }
-        val serverOn = AgentHubService.server != null
+        val server = try {
+            AgentHubService.server
+        } catch (t: Throwable) {
+            null
+        }
+        val serverOn = server != null
+        val serverPort = try {
+            server?.port ?: AgentHubService.PORT
+        } catch (t: Throwable) {
+            AgentHubService.PORT
+        }
+        val requestCount = try {
+            server?.requestCount()
+        } catch (t: Throwable) {
+            null
+        }
+        val nowMs = SystemClock.elapsedRealtime()
+        if (server == null) {
+            observedServer = null
+            serverFirstSeenAtMs = 0L
+        } else if (observedServer !== server) {
+            observedServer = server
+            serverFirstSeenAtMs = nowMs
+        }
+        val serverUptimeMs = if (serverOn && serverFirstSeenAtMs > 0L) {
+            (nowMs - serverFirstSeenAtMs).coerceAtLeast(0L)
+        } else {
+            0L
+        }
         val shizukuAvailable = try {
             Shizuku.pingBinder()
         } catch (t: Throwable) {
@@ -114,8 +179,14 @@ class MainActivity : Activity() {
         statusView.text = buildString {
             append("Accessibility: ")
             append(if (accessibilityOn) "ON" else "OFF")
-            append("\nServer (127.0.0.1:8712): ")
+            append("\nServer (127.0.0.1:")
+            append(serverPort)
+            append("): ")
             append(if (serverOn) "running" else "stopped")
+            append("\nServer uptime (observed): ")
+            append(if (serverOn) formatUptime(serverUptimeMs) else "-")
+            append("\nServer requests: ")
+            append(requestCount?.toString() ?: "-")
             append("\nShizuku available: ")
             append(if (shizukuAvailable) "yes" else "no")
             append("\nShizuku authorized: ")
@@ -123,6 +194,65 @@ class MainActivity : Activity() {
         }
         if (::toggleButton.isInitialized) {
             toggleButton.text = if (serverOn) "Stop server" else "Start server"
+        }
+    }
+
+    private fun openBatteryOptimizationSettings() {
+        val pkg = packageName
+        try {
+            startActivity(
+                Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS)
+                    .setData(Uri.parse("package:$pkg"))
+            )
+            return
+        } catch (t: Throwable) {
+            // Direct request can be unavailable (missing manifest permission
+            // or OEM variant); fall back to the battery-optimisation list.
+        }
+        try {
+            startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+        } catch (t: Throwable) {
+            toast("Could not open battery settings")
+        }
+    }
+
+    private fun copyCurlExamples() {
+        val port = try {
+            AgentHubService.server?.port ?: AgentHubService.PORT
+        } catch (t: Throwable) {
+            AgentHubService.PORT
+        }
+        // Payloads match ActionDispatcher: GET /health, POST /find {textContains,..},
+        // POST /action {action:"tap",x,y}.
+        val examples = """
+            curl http://127.0.0.1:$port/health
+            curl -X POST http://127.0.0.1:$port/find -H 'Content-Type: application/json' -d '{"textContains":"Settings","clickableOnly":true}'
+            curl -X POST http://127.0.0.1:$port/action -H 'Content-Type: application/json' -d '{"action":"tap","x":500,"y":500}'
+        """.trimIndent()
+        try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            if (clipboard == null) {
+                toast("Clipboard unavailable")
+                return
+            }
+            clipboard.setPrimaryClip(ClipData.newPlainText("AgentHub curl examples", examples))
+            toast("curl examples copied")
+        } catch (t: Throwable) {
+            toast("Could not copy curl examples")
+        }
+    }
+
+    private fun formatUptime(ms: Long): String {
+        val totalSeconds = ms / 1000L
+        val hours = totalSeconds / 3600L
+        val minutes = (totalSeconds % 3600L) / 60L
+        val seconds = totalSeconds % 60L
+        return if (hours > 0L) {
+            String.format(Locale.US, "%dh %dm %ds", hours, minutes, seconds)
+        } else if (minutes > 0L) {
+            String.format(Locale.US, "%dm %ds", minutes, seconds)
+        } else {
+            String.format(Locale.US, "%ds", seconds)
         }
     }
 
@@ -218,5 +348,6 @@ class MainActivity : Activity() {
         private const val SHIZUKU_REQUEST_CODE = 1
         private const val NOTIF_REQUEST_CODE = 8713
         private const val SHIZUKU_PACKAGE = "moe.shizuku.privileged.api"
+        private const val REFRESH_INTERVAL_MS = 5_000L
     }
 }

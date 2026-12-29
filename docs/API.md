@@ -11,7 +11,7 @@ machine-readable version at `GET /tools` and `GET /openapi`.
 * [Endpoints](#endpoints)
 * [Common conventions](#common-conventions)
 * [Endpoints in detail](#endpoints-in-detail)
-* [Action enum](#action-enum) · [Batch semantics](#batch-semantics) · [Concurrency model](#concurrency-model) · [Limits](#limits) · [Python client](#python-client)
+* [Action enum](#action-enum) · [Batch semantics](#batch-semantics) · [Concurrency model](#concurrency-model) · [Limits](#limits) · [Python client](#python-client) · [v0.3 additions](#v03-additions)
 
 ## Endpoints
 
@@ -50,6 +50,7 @@ Error bodies are always `{"ok":false,"error":"<message>"}`. Two families:
 |---|---|---|
 | 200 | Success (check `ok` for action-level failures) | all routes |
 | 400 | Bad request: malformed/non-object JSON body, missing or unknown `action`, missing `actions` array, empty shell command, invalid `Content-Length`, malformed request line | dispatcher + HTTP layer |
+| 401 | Token configured but `X-AgentHub-Token` header missing/wrong (v0.3, see [v0.3 additions](#v03-additions)) | dispatcher |
 | 404 | Unknown path | dispatcher |
 | 405 | Known path, wrong method (e.g. `POST /health`, `GET /action`) | dispatcher |
 | 409 | Accessibility service not running (device-required routes/actions with no device) | `/dump`, `/find`, most `/action`s |
@@ -482,3 +483,118 @@ members) but not executed. Concretely, on `POST /action`
 actions, or change state; no request can wait "inside" an open batch. Use
 `POST /batch` for multi-action flows today. A future v0.3 may give
 `batch_open`/`batch_close` real session semantics (see `docs/BRAINSTORM.md`).
+
+## v0.3 additions
+
+> **Status:** v0.3 contract. Supersedes the v0.2 notes above where they
+> conflict (notably the `batch_open`/`batch_close` stub and `/history`
+> entry shape). Additive otherwise: v0.2 requests keep working.
+
+### Authentication — `X-AgentHub-Token` header
+
+When a shared-secret token is configured on the server (non-blank), every
+request must carry it in the `X-AgentHub-Token` header
+(`Limits.AUTH_HEADER` = `x-agenthub-token`; header names are matched
+case-insensitively, and `?token=` is accepted as a fallback):
+
+```http
+GET /health
+X-AgentHub-Token: <secret>
+```
+
+- Missing or wrong token → `401 {"ok":false,"error":"unauthorized","errorKind":"bad_request"}`.
+  Comparison is constant-time (`tokenEquals` in `core/Models.kt`).
+- No token configured → no auth, exactly as before (loopback trust model).
+- Python client: `AgentHub(token="...")`, CLI `--token TOKEN`, or env
+  `AGENTHUB_TOKEN` (constructor/CLI both honour it); the header is sent
+  only when a token is set.
+
+### `errorKind` — machine-readable failure class
+
+`ActionResult.errorKind` (`core/Models.kt`) is emitted in JSON only on
+failure (`""`/absent on success). HTTP error bodies may carry it too
+(e.g. the 401 above and the screenshot 409 below).
+
+| `errorKind` | Meaning |
+|---|---|
+| `not_found` | `click_*`/`find` target absent in the current tree |
+| `no_accessibility` | Accessibility device absent/not bound (route-level `409` family) |
+| `bad_request` | Request failed validation (incl. missing coordinates, unauthorized) |
+| `timeout` | `wait_until` deadline exceeded |
+| `unsupported` | Action/capability not available on this build (incl. `batch_open`, screenshot 409) |
+| `shell_error` | Shell execution threw or failed at the transport level |
+| `device_false` | Device facade returned `false` (e.g. a tap that did not dispatch) |
+| `internal` | Unhandled exception in a handler (`500` family) |
+
+### Coordinate validation (400) and absolute-default guidance
+
+- `tap`/`long_press`/`double_tap` require `x` **and** `y`; `swipe`/`drag`
+  require `x`, `y`, `x2`, `y2`; `pinch` requires `x`, `y`. Missing
+  coordinates → `400`, and nothing is executed (no silent tap at 0,0).
+- **Coordinates are absolute pixels by default.** Relative mode is opt-in
+  per request only: `rel:true` (all axes) or a per-axis `xRel`/`yRel`/
+  `x2Rel`/`y2Rel`. A **numeric** `xRel`/`yRel` *is* the fraction (0..1,
+  clamped): `{"action":"tap","xRel":0.5,"yRel":0.25}` on a 1000×2000
+  screen taps (500, 500) — no `x`/`y` needed in that form.
+- Guidance: prefer absolute `cx`/`cy` from a fresh `/dump` or `/find`
+  immediately before acting (screens/scroll positions change); use
+  relative fractions for portable scripts across devices/rotations.
+
+### `/history` fields (v0.3 shape) and the health/history filter
+
+```json
+→ GET /history
+← 200 {"ok":true,"count":1,"history":[
+  {"seq":7,"method":"POST","path":"/action","ok":true,"status":200,
+   "timestampMs":1730000000000,"durationMs":12,
+   "action":"TAP","actionOk":true,"error":""}]}
+```
+
+- Fields: `seq` (monotonic per server lifetime, from 1), `method`, `path`,
+  `ok` (HTTP status < 400), `status`, `timestampMs`, `durationMs`,
+  `action` (canonical action name; `"-"` for non-action routes),
+  `actionOk` (the `ActionResult.ok` for `/action`/`/batch`/`/shell`;
+  HTTP-level ok otherwise), `error` (`""` on success, else the
+  message/error text, truncated to 200 chars). Latest first, ring-capped
+  at 100 entries.
+- **Filter:** `GET /health` and `GET /history` are *not* recorded —
+  poll them freely; they never grow `count` or appear as entries.
+
+### `GET /screenshot` — `data` field and 409 shape
+
+```json
+← 200 {"ok":true,"action":"SCREENSHOT","encoding":"base64","mime":"image/png",
+       "bytes":123456,"data":"iVBORw0KGgo…"}
+← 409 {"ok":false,"error":"screenshot via accessibility requires API30+ / not available",
+       "errorKind":"unsupported","action":"SCREENSHOT"}
+```
+
+The base64 PNG is the top-level **`data`** field (the Python client's
+`screenshot()` returns this dict; the CLI prints it truncated). On `409`
+there is **no** `data` field at all.
+
+### `/batch` — dropped count is reported
+
+At most the first 50 items (`Limits.MAX_BATCH_ACTIONS`) execute. Extras
+are no longer silent: the response reports how many were dropped, e.g.
+51 items → `"results":[…50 items…],"dropped":"1"`.
+
+### `batch_open`/`batch_close` — now honestly unsupported
+
+v0.3 supersedes the v0.2 `ok:true` stub: `POST /action
+{"action":"batch_open"}` (and `batch_close`) returns HTTP 200 with
+`{"ok":false,"action":"BATCH_OPEN","errorKind":"unsupported",…}`. There
+are still no open/close batch sessions — use `POST /batch`.
+
+### `wait_until` repeats guard
+
+Extended actions (`wait_until`, `click_*`, `scroll_to_text`, `pinch`,
+`drag`, `screenshot`) run **once** per request regardless of `repeats`:
+they loop/poll internally, so `repeats` is not multiplied on top.
+
+### Launch on Android 11+ — manifest `<queries>`
+
+Since API 30, package visibility hides other apps unless declared. The
+app manifest declares `<queries>` for `MAIN`/`LAUNCHER` intents, so
+launcher resolution behind `launch`/`open_app` works on modern Android;
+targets that are not launcher-queryable can still fail to launch.

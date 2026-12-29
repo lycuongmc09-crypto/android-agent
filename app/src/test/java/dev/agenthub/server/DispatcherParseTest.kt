@@ -293,16 +293,20 @@ class DispatcherParseTest {
         call("POST", "/action", """{"action":"tap","x":11,"y":22}""")
         val (s1, h1) = call("GET", "/history")
         assertEquals(200, s1)
-        // +2 completed entries since h0: the tap, and h0's own /history call
-        // (recorded after its response). h1 itself is not yet recorded.
-        assertEquals(c0 + 2, num(h1!!, "count", "size", "total").toInt())
-        assertEquals(n0 + 2, historyEntries(h1).size)
-        // Latest-first: newest completed entry is the tap POST /action.
+        // v0.3: /health and /history are NOT recorded, so the delta since
+        // h0 is +1 (the tap only; was +2 in v0.2 when /history recorded
+        // itself after its response).
+        assertEquals(c0 + 1, num(h1!!, "count", "size", "total").toInt())
+        assertEquals(n0 + 1, historyEntries(h1).size)
+        // Latest-first: newest completed entry is the tap POST /action,
+        // carrying the v0.3 seq/action/actionOk/error fields.
         val newest = Json.asObj(historyEntries(h1).first())!!
         assertEquals("/action", pick(newest, "path", "route", "endpoint"))
         assertEquals("POST", pick(newest, "method"))
-        val second = Json.asObj(historyEntries(h1)[1])!!
-        assertEquals("/history", pick(second, "path", "route", "endpoint"))
+        assertNotNull(pick(newest, "seq"))
+        assertEquals("TAP", pick(newest, "action"))
+        assertEquals(true, pick(newest, "actionOk", "ok"))
+        assertTrue(newest.containsKey("error"))
     }
 
     @Test
@@ -374,19 +378,19 @@ class DispatcherParseTest {
         assertEquals(false, body!!["ok"])
     }
 
-    // ── V2: batch_open / batch_close stub semantics ────────────────────
-    // Chosen semantics (documented here so the implementation matches):
-    // batch_open/batch_close as /action entries are stubs: they return
-    // ok:true with message "use /batch" pointing callers at POST /batch,
-    // executed atomically instead of a collect-then-run protocol.
+    // ── V2/V3: batch_open / batch_close semantics ────────────────────
+    // v0.3 supersedes the v0.2 ok:true "use /batch" stub (test name kept
+    // for continuity): both are now honestly unsupported — ok:false
+    // with errorKind:"unsupported". Use POST /batch for multi-action
+    // flows; there is still no open/close session protocol.
 
     @Test
     fun batchOpenAndCloseAreOkStubsPointingAtBatchRoute() {
         for (a in listOf("batch_open", "batch_close")) {
             val (status, body) = call("POST", "/action", """{"action":"$a"}""")
             assertEquals(200, status)
-            assertEquals(true, body!!["ok"])
-            assertTrue(body["message"].toString().contains("/batch"))
+            assertEquals(false, body!!["ok"])
+            assertEquals("unsupported", body!!["errorKind"])
         }
     }
 
@@ -414,5 +418,142 @@ class DispatcherParseTest {
             d.handle("POST", "/action", emptyMap(), """{"action":"tap","x":1,"y":1}""").first
         )
         assertEquals(200, d.handle("POST", "/shell", emptyMap(), """{"command":"id"}""").first)
+    }
+
+    // ── V3: v0.3 contract (coords / history / auth / errorKind) ───────
+    // Fresh dispatcher per test: v0.3 expectations (401s, history not
+    // recording /health+/history) must not leak from the shared fixture.
+    // FakeDevice already carries screenWidth/screenHeight fields.
+
+    private fun freshDispatcher(d: FakeDevice = FakeDevice()): ActionDispatcher =
+        ActionDispatcher(device = d, shell = FakeShell(), context = null, port = 8712)
+
+    private fun callOn(
+        disp: ActionDispatcher, method: String, path: String, body: String = ""
+    ): Pair<Int, Map<String, Any?>?> {
+        val (status, text) = disp.handle(method, path, emptyMap(), body)
+        return status to Json.asObj(Json.parse(text))
+    }
+
+    @Test
+    fun tapMissingCoordsIs400AndNeverTaps() {
+        val d = FakeDevice(); val disp = freshDispatcher(d)
+        assertEquals(400, callOn(disp, "POST", "/action", """{"action":"tap"}""").first)
+        assertEquals(400, callOn(disp, "POST", "/action", """{"action":"tap","x":100}""").first)
+        assertEquals(400, callOn(disp, "POST", "/action", """{"action":"tap","y":100}""").first)
+        assertTrue(d.events.isEmpty())
+    }
+
+    @Test
+    fun tapNumericRelCoordsScaleToPixels() {
+        // xRel/yRel as numbers are fractions: 0.5*1000=500, 0.25*2000=500.
+        val d = FakeDevice().apply { screenWidth = 1000; screenHeight = 2000 }
+        val disp = freshDispatcher(d)
+        val (status, body) = callOn(
+            disp, "POST", "/action", """{"action":"tap","xRel":0.5,"yRel":0.25}"""
+        )
+        assertEquals(200, status)
+        assertEquals(true, body!!["ok"])
+        assertTrue(
+            "numeric xRel/yRel events=" + d.events,
+            d.events.any { it == "tap:500.0,500.0" || it == "tap:500,500" }
+        )
+    }
+
+    @Test
+    fun historyHasSeqActionActionOkErrorAndSkipsHealthAndHistory() {
+        val disp = freshDispatcher()
+        callOn(disp, "POST", "/action", """{"action":"tap","x":5,"y":6}""")
+        val (_, h1) = callOn(disp, "GET", "/history")
+        val entries1 = historyEntries(h1!!)
+        assertTrue(entries1.isNotEmpty())
+        val newest = Json.asObj(entries1.first())!!
+        assertTrue("seq present: $newest", newest["seq"] is Number)
+        assertEquals("TAP", newest["action"])
+        assertEquals(true, newest["actionOk"])
+        assertTrue("error key present (null ok): $newest", newest.containsKey("error"))
+        // Polling /health (and /history itself) must not grow history.
+        repeat(3) { assertEquals(200, callOn(disp, "GET", "/health").first) }
+        val (_, h2) = callOn(disp, "GET", "/history")
+        assertEquals(entries1.size, historyEntries(h2!!).size)
+        assertEquals(num(h1, "count").toInt(), num(h2, "count").toInt())
+    }
+
+    // v0.3 auth: ActionDispatcher(token=...) + handle(..., headers)
+    // (5-arg handle verified in ActionDispatcher.kt). Wrong/missing
+    // X-AgentHub-Token -> 401; correct token -> routed normally (200).
+    @Test
+    fun unauthorizedWithoutTokenIs401AndCorrectTokenIs200() {
+        val disp = ActionDispatcher(
+            device = FakeDevice(), shell = FakeShell(), context = null,
+            port = 8712, token = "secretTOK"
+        )
+        fun withHeaders(headers: Map<String, String>): Int =
+            disp.handle("GET", "/health", emptyMap(), "", headers).first
+        assertEquals(401, withHeaders(emptyMap()))
+        assertEquals(401, withHeaders(mapOf("x-agenthub-token" to "wrongTOK")))
+        assertEquals(200, withHeaders(mapOf("x-agenthub-token" to "secretTOK")))
+    }
+
+    @Test
+    fun clickTextReturnsMatchedNodeData() {
+        val d = FakeDevice(); val disp = freshDispatcher(d)
+        val (status, body) = callOn(
+            disp, "POST", "/action", """{"action":"click_text","text":"Sign in"}"""
+        )
+        assertEquals(200, status)
+        assertEquals(true, body!!["ok"])
+        val data = Json.asObj(body!!["data"])!!
+        assertEquals("Sign in", data["text"])
+        assertEquals("250.0", data["x"])
+        assertEquals("150.0", data["y"])
+    }
+
+    @Test
+    fun batchOverLimitReportsDroppedCount() {
+        val item = """{"action":"wait","waitMs":0}"""
+        val bodyIn = """{"actions":[${List(51) { item }.joinToString(",")}]}"""
+        val (status, body) = callOn(freshDispatcher(), "POST", "/batch", bodyIn)
+        assertEquals(200, status)
+        assertEquals(50, Json.asList(body!!["results"])!!.size)
+        assertEquals("1", body["dropped"]?.toString())
+    }
+
+    @Test
+    fun batchOpenIsUnsupportedWithErrorKind() {
+        val (status, body) = callOn(
+            freshDispatcher(), "POST", "/action", """{"action":"batch_open"}"""
+        )
+        assertEquals(200, status)
+        assertEquals(false, body!!["ok"])
+        assertEquals("unsupported", body!!["errorKind"])
+    }
+
+    @Test
+    fun waitUntilIgnoresRepeatsAndRunsOnce() {
+        // FakeDevice uses the DeviceFacade defaults (waitUntilText2=false),
+        // so the dispatcher falls back to its manual poll loop. With
+        // timeoutMs=200 a triple run would take ~3x; single-run guard:
+        // extended kinds ignore `repeats`, so elapsed must stay < 1500ms.
+        val t0 = System.currentTimeMillis()
+        val (status, body) = callOn(
+            freshDispatcher(), "POST", "/action",
+            """{"action":"wait_until","text":"__no_such_text__","timeoutMs":200,"repeats":3}"""
+        )
+        val elapsed = System.currentTimeMillis() - t0
+        assertEquals(200, status)
+        assertEquals(false, body!!["ok"])
+        assertTrue("wait_until single-run elapsed=${elapsed}ms", elapsed < 1500)
+    }
+
+    @Test
+    fun screenshotOnFakeIs409UnsupportedWithErrorAndNoData() {
+        val (status, text) = freshDispatcher().handle("GET", "/screenshot", emptyMap(), "")
+        val body = Json.asObj(Json.parse(text))!!
+        assertEquals(409, status)
+        assertEquals(false, body["ok"])
+        assertEquals("unsupported", body["errorKind"])
+        assertTrue("error field present: $body", body.containsKey("error"))
+        assertFalse("data absent on 409: $body", body.containsKey("data"))
     }
 }

@@ -31,6 +31,7 @@ import rikka.shizuku.Shizuku
 class MainActivity : Activity() {
 
     private lateinit var statusView: TextView
+    private lateinit var tokenView: TextView
     private lateinit var toggleButton: Button
 
     private val refreshHandler = Handler(Looper.getMainLooper())
@@ -84,6 +85,20 @@ class MainActivity : Activity() {
             setPadding(0, dp(12), 0, dp(12))
         }
         root.addView(statusView, blockLp())
+
+        // Full token only here on-device (selectable for manual copy);
+        // /status never exposes it. Truncated form also appears in statusView.
+        tokenView = TextView(this).apply {
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            setTextIsSelectable(true)
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        root.addView(tokenView, blockLp())
+
+        root.addView(button("Copy token") {
+            copyToken()
+        }, blockLp())
 
         root.addView(button("Open Accessibility settings") {
             openAccessibilitySettings()
@@ -191,6 +206,16 @@ class MainActivity : Activity() {
             append(if (shizukuAvailable) "yes" else "no")
             append("\nShizuku authorized: ")
             append(if (shizukuAuthorized) "yes" else "no")
+            append("\nAuth token: ")
+            append(currentToken().takeIf { it.isNotBlank() }?.let { it.take(8) + "…" } ?: "-")
+        }
+        if (::tokenView.isInitialized) {
+            val token = currentToken()
+            tokenView.text = if (token.isBlank()) {
+                "Auth token: (start server)"
+            } else {
+                "Auth token:\n$token"
+            }
         }
         if (::toggleButton.isInitialized) {
             toggleButton.text = if (serverOn) "Stop server" else "Start server"
@@ -213,6 +238,31 @@ class MainActivity : Activity() {
             startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
         } catch (t: Throwable) {
             toast("Could not open battery settings")
+        }
+    }
+
+    private fun currentToken(): String = try {
+        AgentHubService.authToken
+    } catch (t: Throwable) {
+        ""
+    }
+
+    private fun copyToken() {
+        val token = currentToken()
+        if (token.isBlank()) {
+            toast("Token unavailable - start server first")
+            return
+        }
+        try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            if (clipboard == null) {
+                toast("Clipboard unavailable")
+                return
+            }
+            clipboard.setPrimaryClip(ClipData.newPlainText("AgentHub auth token", token))
+            toast("token copied")
+        } catch (t: Throwable) {
+            toast("Could not copy token")
         }
     }
 

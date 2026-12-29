@@ -6,21 +6,28 @@ import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
+import android.graphics.Bitmap
 import android.graphics.Path
 import android.graphics.Point
 import android.graphics.Rect
+import android.hardware.HardwareBuffer
 import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.os.SystemClock
+import android.util.Log
+import android.view.Display
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
+import java.io.ByteArrayOutputStream
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 class AgentAccessibilityService : AccessibilityService(), DeviceFacade {
 
@@ -32,6 +39,7 @@ class AgentAccessibilityService : AccessibilityService(), DeviceFacade {
         private const val MAX_DEPTH = 32
         private const val MAX_NODES = 2000
         private const val GESTURE_TIMEOUT_MS = 1500L
+        private const val TAG = "AgentHubSvc"
     }
 
     private val gestureLock = Any()
@@ -472,17 +480,7 @@ class AgentAccessibilityService : AccessibilityService(), DeviceFacade {
         }
     }
 
-    fun clickNode(query: FindQuery): Boolean {
-        val root = dumpTree().nodes.firstOrNull() ?: return false
-        val matches = collectWithAncestor(root, query)
-        if (matches.isEmpty()) return false
-        val target = matches.firstOrNull { it.node.clickable || it.ancestorClickable }?.node
-            ?: matches.first().node
-        if (target.bounds.isEmpty()) return false
-        val cx = target.bounds.centerX().toFloat()
-        val cy = target.bounds.centerY().toFloat()
-        return tap(cx, cy)
-    }
+    fun clickNode(query: FindQuery): Boolean = clickNodeResult(query).first
 
     fun scrollNode(query: FindQuery, forward: Boolean = true, steps: Int = 1): Boolean {
         if (Build.VERSION.SDK_INT < 21) return false
@@ -563,8 +561,8 @@ class AgentAccessibilityService : AccessibilityService(), DeviceFacade {
             lineTo(cx + halfEnd, cy)
         }
         val strokes = listOf(
-            GestureDescription.StrokeDescription(leftEnd, 0L, dur, true),
-            GestureDescription.StrokeDescription(rightEnd, 0L, dur, true)
+            GestureDescription.StrokeDescription(leftEnd, 0L, dur, false),
+            GestureDescription.StrokeDescription(rightEnd, 0L, dur, false)
         )
         return dispatchStrokes(strokes, maxOf(GESTURE_TIMEOUT_MS, dur + GESTURE_TIMEOUT_MS))
     }
@@ -573,12 +571,50 @@ class AgentAccessibilityService : AccessibilityService(), DeviceFacade {
         val hold = holdMs.coerceIn(0L, 10_000L)
         val move = moveMs.coerceIn(50L, 10_000L)
         val total = (hold + move).coerceIn(50L, 20_000L)
-        val path = Path().apply {
+        val holdPath = Path().apply { moveTo(x1, y1) }
+        val movePath = Path().apply {
             moveTo(x1, y1)
             lineTo(x2, y2)
         }
-        val strokes = listOf(GestureDescription.StrokeDescription(path, 0L, total, false))
-        return dispatchStrokes(strokes, maxOf(GESTURE_TIMEOUT_MS, total + GESTURE_TIMEOUT_MS))
+        val builder = GestureDescription.Builder()
+        builder.addStroke(
+            GestureDescription.StrokeDescription(holdPath, 0L, hold.coerceAtLeast(1L), true)
+        )
+        builder.addStroke(
+            GestureDescription.StrokeDescription(movePath, hold, move, false)
+        )
+        val gesture = try {
+            builder.build()
+        } catch (_: Exception) {
+            return false
+        }
+        synchronized(gestureLock) {
+            val latch = CountDownLatch(1)
+            val ok = AtomicBoolean(false)
+            val callback = object : AccessibilityService.GestureResultCallback() {
+                override fun onCompleted(gestureDescription: GestureDescription?) {
+                    ok.set(true)
+                    latch.countDown()
+                }
+
+                override fun onCancelled(gestureDescription: GestureDescription?) {
+                    ok.set(false)
+                    latch.countDown()
+                }
+            }
+            val accepted = try {
+                dispatchGesture(gesture, callback, mainHandler)
+            } catch (_: Exception) {
+                false
+            }
+            if (!accepted) return false
+            return try {
+                latch.await(total + GESTURE_TIMEOUT_MS, TimeUnit.MILLISECONDS) && ok.get()
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
+        }
     }
 
     fun waitUntilText(text: String, timeoutMs: Long, pollMs: Long = 200L): Boolean {
@@ -624,6 +660,128 @@ class AgentAccessibilityService : AccessibilityService(), DeviceFacade {
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 return false
+            }
+        }
+    }
+
+    override fun clickNodeResult(query: FindQuery): Pair<Boolean, UiNode?> {
+        val root = dumpTree().nodes.firstOrNull() ?: return false to null
+        val matches = collectWithAncestor(root, query)
+        if (matches.isEmpty()) return false to null
+        val target = matches.firstOrNull { it.node.clickable || it.ancestorClickable }?.node
+            ?: matches.first().node
+        if (target.bounds.isEmpty()) return false to null
+        val cx = target.bounds.centerX().toFloat()
+        val cy = target.bounds.centerY().toFloat()
+        val ok = tap(cx, cy)
+        return if (ok) true to target else false to null
+    }
+
+    override fun scrollNode2(query: FindQuery, forward: Boolean, steps: Int): Boolean =
+        scrollNode(query, forward, steps)
+
+    override fun scrollToText2(text: String, maxSwipes: Int): Boolean =
+        scrollToText(text, maxSwipes)
+
+    override fun pinch2(cx: Float, cy: Float, scale: Float, durationMs: Long): Boolean =
+        pinch(cx, cy, scale, durationMs)
+
+    override fun drag2(x1: Float, y1: Float, x2: Float, y2: Float, holdMs: Long, moveMs: Long): Boolean =
+        drag(x1, y1, x2, y2, holdMs, moveMs)
+
+    override fun waitUntilText2(text: String, timeoutMs: Long, pollMs: Long): Boolean =
+        waitUntilText(text, timeoutMs, pollMs)
+
+    override fun waitUntilPackage2(pkg: String, timeoutMs: Long, pollMs: Long): Boolean =
+        waitUntilPackage(pkg, timeoutMs, pollMs)
+
+    override fun screenshotBytes(): ByteArray? {
+        if (Build.VERSION.SDK_INT < 30) return null
+        synchronized(gestureLock) {
+            val latch = CountDownLatch(1)
+            val resultRef = AtomicReference<AccessibilityService.ScreenshotResult?>()
+            val failed = AtomicBoolean(false)
+            val callback = object : AccessibilityService.ScreenshotCallback {
+                override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
+                    resultRef.set(result)
+                    latch.countDown()
+                }
+
+                override fun onFailure(errorCode: Int) {
+                    failed.set(true)
+                    Log.w(TAG, "screenshotBytes failed errorCode=$errorCode")
+                    latch.countDown()
+                }
+            }
+            try {
+                takeScreenshot(
+                    Display.DEFAULT_DISPLAY,
+                    Executor { command -> mainHandler.post(command) },
+                    callback
+                )
+            } catch (e: Exception) {
+                Log.w(TAG, "takeScreenshot threw", e)
+                return null
+            }
+            val completed = try {
+                latch.await(5L, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
+            if (!completed || failed.get()) {
+                if (!completed) Log.w(TAG, "screenshotBytes timed out after 5s")
+                return null
+            }
+            val result = resultRef.get() ?: run {
+                Log.w(TAG, "screenshotBytes no result")
+                return null
+            }
+            val hardwareBuffer: HardwareBuffer = result.hardwareBuffer ?: run {
+                Log.w(TAG, "screenshotBytes no hardwareBuffer")
+                return null
+            }
+            var bmp: Bitmap? = null
+            try {
+                bmp = try {
+                    Bitmap.wrapHardwareBuffer(hardwareBuffer, result.colorSpace)
+                } catch (e: Exception) {
+                    Log.w(TAG, "wrapHardwareBuffer failed", e)
+                    null
+                }
+                val bitmap = bmp ?: run {
+                    Log.w(TAG, "wrapHardwareBuffer returned null")
+                    return null
+                }
+                val out = ByteArrayOutputStream()
+                val compressed = try {
+                    bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
+                } catch (e: Exception) {
+                    Log.w(TAG, "screenshot compress failed", e)
+                    false
+                }
+                if (!compressed) {
+                    Log.w(TAG, "screenshot compress returned false")
+                    return null
+                }
+                val bytes = out.toByteArray()
+                if (bytes.size > Limits.MAX_SCREENSHOT_BYTES) {
+                    Log.w(
+                        TAG,
+                        "screenshotBytes ${bytes.size} exceeds cap ${Limits.MAX_SCREENSHOT_BYTES}"
+                    )
+                    return null
+                }
+                return bytes
+            } finally {
+                try {
+                    hardwareBuffer.close()
+                } catch (_: Exception) {
+                }
+                try {
+                    bmp?.recycle()
+                } catch (_: Exception) {
+                }
             }
         }
     }

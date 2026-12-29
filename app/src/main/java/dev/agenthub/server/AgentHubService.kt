@@ -23,6 +23,7 @@ import dev.agenthub.core.ShizukuShell
 import dev.agenthub.core.UiNode
 import dev.agenthub.core.WindowInfo
 import dev.agenthub.ui.MainActivity
+import java.security.SecureRandom
 import rikka.shizuku.Shizuku
 
 /**
@@ -34,6 +35,7 @@ class AgentHubService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        if (authToken.isBlank()) authToken = generateAuthToken()
         createChannel()
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
             startForeground(
@@ -106,7 +108,8 @@ class AgentHubService : Service() {
             val dispatcher = ActionDispatcher(
                 device = LiveDevice(applicationContext),
                 shell = shell,
-                context = applicationContext
+                context = applicationContext,
+                token = authToken
             )
             val http = HttpServer(port = PORT, handler = dispatcher::handle)
             http.start()
@@ -125,6 +128,17 @@ class AgentHubService : Service() {
 
         @Volatile
         var server: HttpServer? = null
+
+        // Token shown only on the device UI (loopback threat model; /status
+        // does NOT expose it — other apps with INTERNET cannot read it there).
+        @Volatile
+        var authToken: String = ""
+
+        fun generateAuthToken(): String {
+            val bytes = ByteArray(Limits.TOKEN_BYTES)
+            SecureRandom().nextBytes(bytes)
+            return bytes.joinToString("") { "%02x".format(it) }
+        }
     }
 }
 
@@ -191,6 +205,36 @@ private class LiveDevice(context: Context) : DeviceFacade {
     override fun globalAction(name: String): Boolean = call { it.globalAction(name) }
 
     override fun launch(packageName: String): Boolean = call { it.launch(packageName) }
+
+    override fun clickNodeResult(query: FindQuery): Pair<Boolean, UiNode?> = try {
+        delegate()?.clickNodeResult(query) ?: (false to null)
+    } catch (t: Throwable) {
+        false to null
+    }
+
+    override fun scrollNode2(query: FindQuery, forward: Boolean, steps: Int): Boolean =
+        call { it.scrollNode2(query, forward, steps) }
+
+    override fun scrollToText2(text: String, maxSwipes: Int): Boolean =
+        call { it.scrollToText2(text, maxSwipes) }
+
+    override fun pinch2(cx: Float, cy: Float, scale: Float, durationMs: Long): Boolean =
+        call { it.pinch2(cx, cy, scale, durationMs) }
+
+    override fun drag2(x1: Float, y1: Float, x2: Float, y2: Float, holdMs: Long, moveMs: Long): Boolean =
+        call { it.drag2(x1, y1, x2, y2, holdMs, moveMs) }
+
+    override fun waitUntilText2(text: String, timeoutMs: Long, pollMs: Long): Boolean =
+        call { it.waitUntilText2(text, timeoutMs, pollMs) }
+
+    override fun waitUntilPackage2(pkg: String, timeoutMs: Long, pollMs: Long): Boolean =
+        call { it.waitUntilPackage2(pkg, timeoutMs, pollMs) }
+
+    override fun screenshotBytes(): ByteArray? = try {
+        delegate()?.screenshotBytes()
+    } catch (t: Throwable) {
+        null
+    }
 
     private inline fun call(block: (DeviceFacade) -> Boolean): Boolean = try {
         delegate()?.let(block) ?: false

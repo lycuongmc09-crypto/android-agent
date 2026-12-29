@@ -170,6 +170,13 @@ print(hub.shell("getprop ro.product.model")["stdout"])
 - **Python client + CLI** gain matching helpers/subcommands (`click-text`, `click-id`, `scroll-to-text`, `wait-until`, `history`, `screenshot`, `pinch`, `drag`); `batch_open`/`batch_close` remain documented stubs — use `/batch`.
 - Details: [docs/API.md](docs/API.md#v02-additions). Roadmap ideas: [docs/BRAINSTORM.md](docs/BRAINSTORM.md).
 
+## What's new in v0.3
+
+- **Optional shared-secret auth:** with a token configured, every request needs the `X-AgentHub-Token` header (missing/wrong → `401`); no token = unchanged loopback behaviour. Python: `AgentHub(token=...)`, CLI `--token`, or env `AGENTHUB_TOKEN`.
+- **Machine-readable failures:** `ActionResult.errorKind` (`not_found|no_accessibility|bad_request|timeout|unsupported|shell_error|device_false|internal`, absent on success); `/history` entries gain `seq`/`action`/`actionOk`/`error` (`/health` + `/history` themselves are not recorded).
+- **Stricter coords & batch:** tap/swipe/etc. without required coordinates → `400` (coordinates are absolute pixels by default; numeric `xRel`/`yRel` are fractions); `/batch` reports dropped items past 50 (`"dropped":"1"`); `batch_open`/`batch_close` are now honestly `unsupported`; `GET /screenshot` carries the PNG in its top-level `data` field (`409` + `errorKind:"unsupported"` when unavailable).
+- Details: [docs/API.md](docs/API.md#v03-additions).
+
 ## API summary
 
 | Method & path | Purpose |
@@ -191,11 +198,14 @@ Details, field aliases, error codes, action table, limits and concurrency:
 
 - **Loopback only.** The server binds `127.0.0.1` exclusively — never
   `0.0.0.0`. Nothing is reachable from the LAN/Wi-Fi.
-- **No authentication — by design, and it matters.** Any process that can
-  reach `127.0.0.1:8712` on the phone (any installed app, or your host
-  machine once you `adb forward`) can drive the UI and run shell commands,
-  at the app-sandbox uid, or elevated if you granted Shizuku. Treat the
-  phone/host as trusted while the server runs; stop it when done.
+- **No authentication by default — by design, and it matters.** Any process
+  that can reach `127.0.0.1:8712` on the phone (any installed app, or your
+  host machine once you `adb forward`) can drive the UI and run shell
+  commands, at the app-sandbox uid, or elevated if you granted Shizuku.
+  Treat the phone/host as trusted while the server runs; stop it when done.
+  You can configure a shared-secret token (v0.3): requests without a
+  correct `X-AgentHub-Token` header then get `401` (the Python client
+  sends it via `token=`/`--token`/`AGENTHUB_TOKEN`).
 - `adb forward tcp:8712 tcp:8712` exposes the port on the **host's**
   loopback only. Do not forward it further (no LAN exposure, no
   `adb reverse` tricks onto untrusted networks).

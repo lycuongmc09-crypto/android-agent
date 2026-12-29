@@ -27,7 +27,7 @@ after the list). Rationale is one line each. Companion: `docs/API.md`.
 16. `wait_until(text?,package?,timeoutMs)` server-side poll (~100 ms) — one request instead of client poll loops. [v0.2]
 17. `wait_idle(timeoutMs)` — returns when window tree stops changing (debounced dump hash).
 18. `/dump?flat=true` — flattened node list with depth paths (`0/2/1`) for easier agent parsing.
-19. `/find` returning `matchedAncestor` — report which clickable ancestor will actually receive the tap.
+19. `/find` returning `matchedAncestor` — report which clickable ancestor will actually receive the tap. [v0.3-partial: `click_text`/`click_desc`/`click_id` results report the matched node's `text`/`x`/`y` in `data`; a `/find` `matchedAncestor` field itself is still open]
 20. Node `path` field in `/dump`/`/find` output — stable-ish re-location after re-dump without re-searching.
 21. `find` with `visibleOnly:true` (has non-empty bounds + `visibleToUser`) — filters off-screen list items.
 22. Regex text match: `textRegex` in FindQuery — "Order #1234" without brittle contains strings.
@@ -92,11 +92,11 @@ after the list). Rationale is one line each. Companion: `docs/API.md`.
 69. Tapheatmap dump: record tap points to ring buffer, `GET /heatmap` — see where agents keep missing.
 70. Session recording export: `/history` + screenshots zipped as `GET /session.zip` — reproducible bug reports.
 71. `durationMs` already per-action [v0.1]; add `queueMs` (time waiting for device lock) to split latency sources.
-72. Error taxonomy in history: `errorKind:"no_device|not_found|timeout|…"`, not free-text only.
+72. Error taxonomy in history: `errorKind:"no_device|not_found|timeout|…"` (`no_accessibility|not_found|bad_request|timeout|unsupported|shell_error|device_false|internal`), not free-text only. [v0.3: `ActionResult.errorKind` + `/history` `seq`/`action`/`actionOk`/`error` entries]
 
 ## Security (73–82)
 
-73. Loopback-only bind [v0.1] + optional shared-secret header (`X-AgentHub-Token`, env/prop configured) — other local apps can't drive UI blind.
+73. Loopback-only bind [v0.1] + optional shared-secret header (`X-AgentHub-Token`, env/prop configured) — other local apps can't drive UI blind. [v0.3 done: token-gated 401 `bad_request`, constant-time compare; Python client `token=`/`--token`/`AGENTHUB_TOKEN`]
 74. Per-action capability gates: `allowShell:false`/`allowGlobal:false` in a server config file — least privilege per deployment.
 75. Shell command policy (allowlist/blocklist, #34) with audit entries in `/history`.
 76. Screenshot redaction hook: blur `FLAG_SECURE`/password-field regions before base64 encode.
@@ -127,7 +127,7 @@ after the list). Rationale is one line each. Companion: `docs/API.md`.
 95. Screenshot-shape contract test: 409 path + base64 round-trip on a fake capture. [NEXT]
 96. Python client wire-format tests: assert each helper sends *only* documented fields. [NEXT]
 97. CLI smoke test: `click-text`/`history`/`screenshot` print truncated JSON, exit codes correct.
-98. Emulator E2E (CI `android-emulator-runner`): tap-by-id on a fixture app, scroll_to_text in a list.
+98. Emulator E2E (CI `android-emulator-runner`): tap-by-id on a fixture app, scroll_to_text in a list. [v0.3: CI `emulator-smoke` job added via `android-emulator-runner` — installs APK and smoke-tests MainActivity; fixture tap-by-id/scroll_to_text steps still to extend]
 99. Concurrency stress: parallel `/shell` + `/action` + batch — assert no gesture overlap, no deadlocks.
 100. Fuzz: random JSON bodies to `/action`/`/batch` — server always answers JSON (never hangs/crashes).
 

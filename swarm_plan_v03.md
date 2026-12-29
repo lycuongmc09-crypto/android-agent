@@ -1,0 +1,5 @@
+# Plan v0.3 (Review fixes + Brainstorm #73/#72/#19/#98)
+Contract frozen v0.3: Models.RemoteAction += CLICK_ID, SCROLL_TO_TEXT, WAIT_UNTIL, PINCH, DRAG, SCREENSHOT. DeviceFacade += clickNodeResult/scrollNode2/scrollToText2/pinch2/drag2/waitUntilText2/waitUntilPackage2/screenshotBytes. ActionResult.errorKind. Limits AUTH_HEADER/CONSTANT_TIME token gen. coords required. Dispatcher UI lock + auth + history seq/action/actionOk/error filter health/history. /screenshot data field. Manifest queries MAIN/LAUNCHER. A11y XML canTakeScreenshot. Gesture pinch/drag continueStroke correct. CI emulator job.
+Check: gh run watch (unit+assemble+emulator-smoke) — testDebugUnitTest acceptance per slice on CI.
+Tasks: T1 Models, T2 Service, T3 Dispatcher, T4 HttpServer auth header pass, T5 Manifest+XML+CI, T6 Service+UI token, T7 Tests, T8 Client, T9 Docs, T10 Brainstorm sync. Critical: T1 -> T2/T3 -> T5/T6 -> CI green -> device smoke.
+Repo hygiene (main): git rm --cached ._*cache* + .gitignore *.exe/._cache_*; Synaptics NOT signed = user MUST scan offline + rotate creds (Claude advice) — agents never touch processes.

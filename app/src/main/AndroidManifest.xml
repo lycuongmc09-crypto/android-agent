@@ -10,6 +10,13 @@
     <!-- Grant via Settings prompt from MainActivity when Shizuku is present. -->
     <uses-permission android:name="moe.shizuku.manager.permission.API_V23" />
 
+    <queries>
+        <intent>
+            <action android:name="android.intent.action.MAIN" />
+            <category android:name="android.intent.category.LAUNCHER" />
+        </intent>
+    </queries>
+
     <application
         android:name=".AgentHubApp"
         android:allowBackup="false"

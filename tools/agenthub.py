@@ -7,12 +7,14 @@ See docs/API.md for the endpoint reference.
 Library:
     from agenthub import AgentHub
     hub = AgentHub()                       # http://127.0.0.1:8712
+    hub = AgentHub(token="...")            # v0.3: sends X-AgentHub-Token
+                                           # (or set env AGENTHUB_TOKEN)
     hub.tap(500, 800)
     hub.find(textContains="Sign in", clickableOnly=True)
     hub.shell("getprop ro.build.version.release")
 
 CLI:
-    python tools/agenthub.py [--base URL] health
+    python tools/agenthub.py [--base URL] [--token TOKEN] health
     python tools/agenthub.py shell "id"
     python tools/agenthub.py tap 500 800
     python tools/agenthub.py find --textContains "Sign in" --clickable-only
@@ -25,6 +27,7 @@ CLI:
 """
 import argparse
 import json
+import os
 import sys
 import urllib.error
 import urllib.request
@@ -43,9 +46,12 @@ class AgentHubError(Exception):
 
 
 class AgentHub:
-    def __init__(self, base=DEFAULT_BASE, timeout=30):
+    def __init__(self, base=DEFAULT_BASE, timeout=30, token=""):
         self.base = base.rstrip("/")
         self.timeout = timeout
+        # v0.3 shared-secret auth: sent as X-AgentHub-Token when set.
+        # Empty token falls back to the AGENTHUB_TOKEN environment variable.
+        self.token = token or os.environ.get("AGENTHUB_TOKEN", "")
 
     # -- transport -----------------------------------------------------------
 
@@ -53,6 +59,8 @@ class AgentHub:
         """Return (status, parsed-json). Raises AgentHubError on HTTP errors."""
         data = None
         headers = {"Accept": "application/json"}
+        if self.token:
+            headers["X-AgentHub-Token"] = self.token
         if body is not None:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
@@ -178,10 +186,13 @@ class AgentHub:
         return self._call("GET", "/history")
 
     def screenshot(self):
-        """GET /screenshot — returns the parsed dict (incl. base64 payload).
+        """GET /screenshot — returns the parsed dict.
 
-        Callers that print it should truncate (the CLI does). Raises
-        AgentHubError on HTTP errors (e.g. 409 when unavailable)."""
+        v0.3 shape: {"ok":true,"action":"SCREENSHOT","encoding":"base64",
+        "mime":"image/png","bytes":N,"data":"<base64 PNG>"} — the image
+        bytes are in the top-level `data` field. Callers that print it
+        should truncate (the CLI does). Raises AgentHubError on HTTP
+        errors (e.g. 409 with errorKind "unsupported" when unavailable)."""
         return self._call("GET", "/screenshot")
 
     def pinch(self, x, y, scale):
@@ -227,6 +238,8 @@ def main(argv=None):
     ap = argparse.ArgumentParser(prog="agenthub.py", description="AgentHub HTTP client")
     ap.add_argument("--base", default=DEFAULT_BASE)
     ap.add_argument("--timeout", type=float, default=30)
+    ap.add_argument("--token", default=os.environ.get("AGENTHUB_TOKEN", ""),
+                    help="v0.3 shared-secret token (or env AGENTHUB_TOKEN)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("health")
@@ -303,7 +316,7 @@ def main(argv=None):
     p.add_argument("--duration-ms", type=int, dest="duration_ms")
 
     args = ap.parse_args(argv)
-    hub = AgentHub(args.base, timeout=args.timeout)
+    hub = AgentHub(args.base, timeout=args.timeout, token=args.token)
     try:
         if args.cmd == "health":
             result = hub.health()
@@ -315,7 +328,7 @@ def main(argv=None):
             result = hub.dump()
         elif args.cmd == "find":
             kw = {k: v for k, v in vars(args).items()
-                  if k not in ("cmd", "base", "timeout") and v not in (None, False)}
+                  if k not in ("cmd", "base", "timeout", "token") and v not in (None, False)}
             result = hub.find(**kw)
         elif args.cmd == "action":
             result = hub.action(args.action, **json.loads(args.json))

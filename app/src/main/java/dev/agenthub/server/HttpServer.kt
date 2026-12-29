@@ -23,8 +23,17 @@ import java.util.concurrent.atomic.AtomicLong
  */
 class HttpServer(
     port: Int = Limits.PORT_DEFAULT,
-    private val handler: (method: String, path: String, query: Map<String, String>, body: String) -> Pair<Int, String>
+    private val handler: (method: String, path: String, query: Map<String, String>, body: String, headers: Map<String, String>) -> Pair<Int, String>
 ) {
+    // Legacy 4-arg handler (same name/types for named-arg callers): wrapped
+    // into the 5-arg primary, ignoring headers. Delegation runs before the
+    // primary properties below are initialized, so the lambda is passed
+    // inline rather than assigned in a secondary-constructor body.
+    constructor(
+        port: Int = Limits.PORT_DEFAULT,
+        handler: (method: String, path: String, query: Map<String, String>, body: String) -> Pair<Int, String>
+    ) : this(port, { method, path, query, body, _headers -> handler(method, path, query, body) })
+
     private val requestedPort: Int = port
 
     /** Actual bound port once started; the requested port before that. */
@@ -218,7 +227,7 @@ class HttpServer(
         val method = if (isHead) "GET" else rawMethod
 
         val (status, responseBody) = try {
-            handler(method, path, query, body)
+            handler(method, path, query, body, headers)
         } catch (e: Exception) {
             500 to errorBody(e.message ?: e.javaClass.simpleName ?: "internal error")
         }

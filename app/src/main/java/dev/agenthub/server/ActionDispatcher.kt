@@ -1,13 +1,8 @@
 package dev.agenthub.server
 
-import android.accessibilityservice.AccessibilityService
 import android.content.Context
 import android.content.pm.PackageManager
-import android.graphics.Bitmap
-import android.os.Build
-import android.view.Display
 import dev.agenthub.core.ActionResult
-import dev.agenthub.core.AgentAccessibilityService
 import dev.agenthub.core.DeviceFacade
 import dev.agenthub.core.DeviceStatus
 import dev.agenthub.core.FindQuery
@@ -19,14 +14,9 @@ import dev.agenthub.core.ShellFacade
 import dev.agenthub.core.UiNode
 import dev.agenthub.core.WindowInfo
 import dev.agenthub.core.toJson
-import java.io.ByteArrayOutputStream
-import java.lang.reflect.Method
+import dev.agenthub.core.tokenEquals
 import java.util.Collections
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.Executors
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicLong
-import java.util.concurrent.atomic.AtomicReference
 
 // HTTP route dispatcher for the on-device agent API. Pure routing +
 // parsing + execution glue over DeviceFacade / ShellFacade; the socket
@@ -36,18 +26,24 @@ class ActionDispatcher(
     private val shell: ShellFacade,
     private val context: Context?,
     private val startedAtMs: Long = System.currentTimeMillis(),
-    private val port: Int = Limits.PORT_DEFAULT
+    private val port: Int = Limits.PORT_DEFAULT,
+    private val token: String = "",
+    private val uiLock: Any = Any()
 ) {
 
     // ── Request history + latency stats ────────────────────────────────
 
     private data class HistoryEntry(
+        val seq: Long,
         val method: String,
         val path: String,
         val ok: Boolean,
         val status: Int,
         val timestampMs: Long,
-        val durationMs: Long
+        val durationMs: Long,
+        val action: String = "-",
+        val actionOk: Boolean = true,
+        val error: String = ""
     )
 
     private val historyEntries: MutableList<HistoryEntry> =
@@ -56,44 +52,113 @@ class ActionDispatcher(
     private val totalRequests = AtomicLong(0)
     private val errorCount = AtomicLong(0)
     private val totalDurationMs = AtomicLong(0)
+    private val historySeq = AtomicLong(0)
+    private val histAction = ThreadLocal<String>()
 
     @Volatile
     private var lastDurationMs: Long = 0
 
-    private fun recordHistory(method: String, path: String, status: Int, durationMs: Long, ts: Long) {
+    private fun recordHistory(
+        method: String, path: String, status: Int, durationMs: Long, ts: Long,
+        action: String = "-", actionOk: Boolean = status < 400, error: String = ""
+    ) {
         val ok = status < 400
         totalRequests.incrementAndGet()
         totalDurationMs.addAndGet(durationMs)
         lastDurationMs = durationMs
         if (!ok) errorCount.incrementAndGet()
+        val seq = historySeq.incrementAndGet()
         synchronized(historyEntries) {
-            historyEntries.add(HistoryEntry(method, path, ok, status, ts, durationMs))
+            historyEntries.add(
+                HistoryEntry(seq, method, path, ok, status, ts, durationMs, action, actionOk, error.take(200))
+            )
             while (historyEntries.size > 100) historyEntries.removeAt(0)
         }
     }
 
     private fun historyEntryJson(e: HistoryEntry): String = buildString {
-        append("{\"method\":").append(Json.str(e.method))
+        append("{\"seq\":").append(e.seq)
+        append(",\"method\":").append(Json.str(e.method))
         append(",\"path\":").append(Json.str(e.path))
         append(",\"ok\":").append(e.ok)
         append(",\"status\":").append(e.status)
         append(",\"timestampMs\":").append(e.timestampMs)
         append(",\"durationMs\":").append(e.durationMs)
+        append(",\"action\":").append(Json.str(e.action))
+        append(",\"actionOk\":").append(e.actionOk)
+        append(",\"error\":").append(Json.str(e.error))
         append("}")
     }
 
-    fun handle(method: String, path: String, query: Map<String, String>, body: String): Pair<Int, String> {
+    private fun historyInfo(p: String, bodyText: String, status: Int): Triple<String, Boolean, String> {
+        val fallbackAction = when (p) {
+            "/action" -> histAction.get() ?: "-"
+            "/batch" -> "BATCH"
+            "/shell" -> "SHELL"
+            else -> "-"
+        }
+        val isActionPath = p == "/action" || p == "/batch" || p == "/shell"
+        var okBool: Boolean? = null
+        var errStr = ""
+        var parsedAction: String? = null
+        if (bodyText.length <= 1_000_000) {
+            try {
+                val obj = Json.asObj(Json.parse(bodyText))
+                if (obj != null) {
+                    okBool = obj["ok"] as? Boolean
+                    parsedAction = Json.asStr(obj["action"])
+                    errStr = (obj["error"] as? String) ?: (obj["message"] as? String) ?: ""
+                    if (p == "/batch" && errStr.isBlank() && okBool == false) {
+                        val firstBad = Json.asList(obj["results"])?.firstNotNullOfOrNull { item ->
+                            val m = Json.asObj(item) ?: return@firstNotNullOfOrNull null
+                            if ((m["ok"] as? Boolean) == false) (m["message"] as? String) ?: (m["error"] as? String) else null
+                        }
+                        if (!firstBad.isNullOrBlank()) errStr = firstBad
+                    }
+                    if (p == "/shell" && errStr.isBlank() && okBool == false && obj["exitCode"] != null) {
+                        errStr = "exitCode=${obj["exitCode"]}"
+                    }
+                }
+            } catch (t: Throwable) { }
+        }
+        val actionName = if (p == "/action" && fallbackAction != "-") fallbackAction
+            else if (p == "/action") parsedAction ?: fallbackAction
+            else fallbackAction
+        val actionOk = if (isActionPath) (okBool ?: (status < 400)) else (status < 400)
+        return Triple(actionName.ifEmpty { "-" }, actionOk, errStr.take(200))
+    }
+
+    fun handle(
+        method: String, path: String, query: Map<String, String>, body: String,
+        headers: Map<String, String> = emptyMap()
+    ): Pair<Int, String> {
+        histAction.set("-")
         val startNs = System.nanoTime()
         val ts = System.currentTimeMillis()
         val m = method.trim().uppercase()
         val p = normalizePath(path)
         val result = try {
-            route(m, p, query, body, startNs, ts)
+            if (token.isNotBlank()) {
+                val supplied = headers[Limits.AUTH_HEADER]
+                    ?: headers.entries.firstOrNull { it.key.equals(Limits.AUTH_HEADER, ignoreCase = true) }?.value
+                    ?: query["token"]
+                if (!tokenEquals(token, supplied)) {
+                    401 to Json.obj("ok" to false, "error" to "unauthorized", "errorKind" to "bad_request")
+                } else {
+                    route(m, p, query, body, startNs, ts)
+                }
+            } else {
+                route(m, p, query, body, startNs, ts)
+            }
         } catch (t: Throwable) {
-            500 to errorJson("internal error: ${t.message ?: t.javaClass.simpleName}")
+            500 to errorJson("internal error: ${t.message ?: t.javaClass.simpleName}", "internal")
         }
         val durMs = elapsedSince(startNs)
-        recordHistory(m, p, result.first, durMs, ts)
+        if (!(m == "GET" && (p == "/health" || p == "/history"))) {
+            val (hAction, hOk, hErr) = historyInfo(p, result.second, result.first)
+            recordHistory(m, p, result.first, durMs, ts, hAction, hOk, hErr)
+        }
+        histAction.remove()
         return result
     }
 
@@ -124,14 +189,15 @@ class ActionDispatcher(
             "/action" -> if (method == "POST") action(body) else methodNotAllowed(method, path)
             "/batch" -> if (method == "POST") batch(body) else methodNotAllowed(method, path)
             "/shell" -> if (method == "POST") shellRoute(body) else methodNotAllowed(method, path)
-            else -> 404 to errorJson("not found: $method $path")
+            else -> 404 to errorJson("not found: $method $path", "not_found")
         }
 
     private fun methodNotAllowed(method: String, path: String): Pair<Int, String> =
-        405 to errorJson("method not allowed: $method $path")
+        405 to errorJson("method not allowed: $method $path", "bad_request")
 
-    private fun errorJson(message: String): String =
-        Json.obj("ok" to false, "error" to message)
+    private fun errorJson(message: String, errorKind: String = ""): String =
+        if (errorKind.isEmpty()) Json.obj("ok" to false, "error" to message)
+        else Json.obj("ok" to false, "error" to message, "errorKind" to errorKind)
 
     private fun uptimeMs(): Long = (System.currentTimeMillis() - startedAtMs).coerceAtLeast(0L)
 
@@ -147,7 +213,7 @@ class ActionDispatcher(
         return 200 to Json.obj(
             "ok" to true,
             "service" to "agenthub",
-            "version" to "0.1.0",
+            "version" to "0.3.0",
             "uptimeMs" to uptimeMs(),
             "port" to port,
             "requests" to requests,
@@ -161,9 +227,9 @@ class ActionDispatcher(
 
     private fun historyRoute(method: String, startNs: Long, ts: Long): Pair<Int, String> {
         val snapshot: List<HistoryEntry> = synchronized(historyEntries) { ArrayList(historyEntries) }
-        // Return only completed entries (latest first). This call itself is
-        // recorded by handle() after the response, so it appears in the
-        // NEXT /history reply — count grows by exactly 1 per completed call.
+        // Return only completed entries (latest first). GET /health and
+        // GET /history are not recorded (poll noise), so this call never
+        // appears in history.
         val entries = snapshot.reversed()
         val arr = entries.joinToString(",", "[", "]") { historyEntryJson(it) }
         return 200 to "{\"ok\":true,\"count\":${entries.size},\"history\":$arr}"
@@ -231,10 +297,10 @@ class ActionDispatcher(
 
     private fun toolsJson(): String {
         val tools = listOf(
-            toolJson("health", "GET", "/health", "Liveness, version, uptime, port and latency stats (requests/errors/avgMs).", emptyList()),
+            toolJson("health", "GET", "/health", "Liveness, version, uptime, port and latency stats (requests/errors/avgMs). When a token is configured, send header x-agenthub-token (or ?token=).", emptyList()),
             toolJson("status", "GET", "/status", "Merged device status: accessibility, screen, foreground app, battery, Shizuku.", emptyList()),
-            toolJson("history", "GET", "/history", "Recent request history (latest first, max 100): method, path, ok, status, timestampMs, durationMs.", emptyList()),
-            toolJson("screenshot", "GET", "/screenshot", "Capture screenshot as base64 PNG via accessibility takeScreenshot (API 30+); 409 when unavailable.", emptyList()),
+            toolJson("history", "GET", "/history", "Recent request history (latest first, max 100): seq, method, path, ok, status, timestampMs, durationMs, action, actionOk, error.", emptyList()),
+            toolJson("screenshot", "GET", "/screenshot", "Capture screenshot as base64 PNG via device screenshotBytes(); 409 when unavailable. Auth header x-agenthub-token applies when a token is configured.", emptyList()),
             toolJson("tools", "GET", "/tools", "This route list (agent self-description, read this first).", emptyList()),
             toolJson("openapi", "GET", "/openapi", "Minimal OpenAPI 3.0 description of all paths.", emptyList()),
             toolJson("dump", "GET", "/dump", "Dump the current accessibility window tree as nested UiNodes.", listOf("max?")),
@@ -243,7 +309,9 @@ class ActionDispatcher(
             toolJson("batch", "POST", "/batch", "Execute a list of actions sequentially (screen state is shared, so no parallelism in-batch). Concurrency lives across separate /action and /shell requests.", listOf("actions", "stopOnError?")),
             toolJson("shell", "POST", "/shell", "Run a shell command via local or Shizuku identity.", listOf("command", "timeoutMs?", "via?"))
         )
-        return "{\"ok\":true,\"tools\":[${tools.joinToString(",")}]}"
+        return "{\"ok\":true,\"authHeader\":" + Json.str(Limits.AUTH_HEADER) +
+            ",\"authNote\":" + Json.str("When a token is configured, send header x-agenthub-token: <token> (or ?token=<token>); unauthenticated requests get 401.") +
+            ",\"tools\":[${tools.joinToString(",")}]}"
     }
 
     private fun openapiJson(): String {
@@ -263,12 +331,12 @@ class ActionDispatcher(
             "\"/health\":{\"get\":${getOp("Health check")}}",
             "\"/status\":{\"get\":${getOp("Merged device and Shizuku status")}}",
             "\"/history\":{\"get\":${getOp("Recent request history, latest first (max 100)")}}",
-            "\"/screenshot\":{\"get\":${getOp("Capture screenshot as base64 PNG (API 30+); 409 when unavailable")}}",
+            "\"/screenshot\":{\"get\":${getOp("Capture screenshot as base64 PNG via device screenshotBytes(); 409 when unavailable")}}",
             "\"/tools\":{\"get\":${getOp("List of all routes (self-description)")}}",
             "\"/openapi\":{\"get\":${getOp("OpenAPI 3.0 description of this API")}}",
             "\"/dump\":{\"get\":${getOp("Dump current accessibility window tree")}}",
             "\"/find\":{\"post\":${postOp("Find UI nodes matching a query", listOf("text" to "string", "textContains" to "string", "desc" to "string", "descContains" to "string", "id" to "string", "idContains" to "string", "clsContains" to "string", "clickableOnly" to "boolean", "maxResults" to "integer", "exact" to "boolean"))}}",
-            "\"/action\":{\"post\":${postOp("Execute one UI/shell action", listOf("action" to "string", "x" to "number", "y" to "number", "x2" to "number", "y2" to "number", "rel" to "boolean", "xRel" to "boolean", "yRel" to "boolean", "x2Rel" to "boolean", "y2Rel" to "boolean", "durationMs" to "integer", "text" to "string", "desc" to "string", "id" to "string", "package" to "string", "key" to "string", "global" to "string", "command" to "string", "timeoutMs" to "integer", "via" to "string", "waitMs" to "integer", "repeats" to "integer", "forward" to "boolean", "steps" to "integer", "maxSwipes" to "integer", "pollMs" to "integer", "scale" to "number", "holdMs" to "integer"))}}",
+            "\"/action\":{\"post\":${postOp("Execute one UI/shell action", listOf("action" to "string", "x" to "number", "y" to "number", "x2" to "number", "y2" to "number", "rel" to "boolean", "xRel" to "number", "yRel" to "number", "x2Rel" to "number", "y2Rel" to "number", "durationMs" to "integer", "text" to "string", "desc" to "string", "id" to "string", "package" to "string", "key" to "string", "global" to "string", "command" to "string", "timeoutMs" to "integer", "via" to "string", "waitMs" to "integer", "repeats" to "integer", "forward" to "boolean", "steps" to "integer", "maxSwipes" to "integer", "pollMs" to "integer", "scale" to "number", "holdMs" to "integer"))}}",
             "\"/batch\":{\"post\":${postOp("Execute actions sequentially", listOf("actions" to "array", "stopOnError" to "boolean"))}}",
             "\"/shell\":{\"post\":${postOp("Execute a shell command", listOf("command" to "string", "timeoutMs" to "integer", "via" to "string"))}}"
         ).joinToString(",")
@@ -276,16 +344,19 @@ class ActionDispatcher(
         return buildString {
             append("{\"openapi\":\"3.0.0\",\"info\":{")
             append("\"title\":").append(Json.str("AgentHub"))
-            append(",\"version\":").append(Json.str("0.1.0"))
-            append(",\"description\":").append(Json.str("On-device HTTP API: accessibility UI automation and shell execution. Agents should read /tools first."))
-            append("},\"paths\":{").append(paths).append("}}")
+            append(",\"version\":").append(Json.str("0.3.0"))
+            append(",\"description\":").append(Json.str("On-device HTTP API: accessibility UI automation and shell execution. Agents should read /tools first. When a token is configured, send header x-agenthub-token: <token> (or ?token=<token>); unauthenticated requests get 401."))
+            append("},\"components\":{\"securitySchemes\":{\"ApiKeyAuth\":{\"type\":\"apiKey\",\"in\":\"header\",\"name\":")
+            append(Json.str(Limits.AUTH_HEADER)).append("}}}")
+            append(",\"security\":[{\"ApiKeyAuth\":[]}]")
+            append(",\"paths\":{").append(paths).append("}}")
         }
     }
 
     // ── GET /dump ──────────────────────────────────────────────────────
 
     private fun dump(query: Map<String, String>): Pair<Int, String> {
-        val d = device ?: return 409 to errorJson("accessibility service not running")
+        val d = device ?: return 409 to errorJson("accessibility service not running", "no_accessibility")
         val max = (query["max"] ?: query["limit"])?.toIntOrNull()
         val window: WindowInfo = d.dumpTree().let { w ->
             if (max != null) w.copy(nodes = w.nodes.take(max.coerceAtLeast(0))) else w
@@ -296,8 +367,8 @@ class ActionDispatcher(
     // ── POST /find ─────────────────────────────────────────────────────
 
     private fun find(body: String): Pair<Int, String> {
-        val obj = parseBodyObj(body) ?: return 400 to errorJson("invalid JSON body")
-        val d = device ?: return 409 to errorJson("accessibility service not running")
+        val obj = parseBodyObj(body) ?: return 400 to errorJson("invalid JSON body", "bad_request")
+        val d = device ?: return 409 to errorJson("accessibility service not running", "no_accessibility")
         val matches: List<UiNode> = d.find(parseFindQuery(obj))
         val arr = matches.joinToString(",", "[", "]") { it.toJson() }
         return 200 to "{\"ok\":true,\"count\":${matches.size},\"matches\":$arr}"
@@ -328,49 +399,58 @@ class ActionDispatcher(
     // ── POST /action + /batch ──────────────────────────────────────────
 
     private fun requiresDevice(action: RemoteAction): Boolean = when (action) {
-        RemoteAction.SHELL, RemoteAction.WAIT, RemoteAction.STATUS -> false
+        RemoteAction.SHELL, RemoteAction.WAIT, RemoteAction.STATUS,
+        RemoteAction.BATCH_OPEN, RemoteAction.BATCH_CLOSE -> false
         else -> true
     }
 
-    // Actions implemented here beyond the frozen RemoteAction enum
-    // (CLICK_ID, SCROLL_TO_TEXT, WAIT_UNTIL, PINCH, DRAG, SCREENSHOT):
-    // parseCommand maps them onto a placeholder enum value and carries
-    // the canonical name in ParsedCommand.kind.
+    // v0.3 kinds (in the frozen enum now) + SCREENSHOT.
     private val newKinds = setOf(
-        "CLICK_TEXT", "CLICK_DESC", "CLICK_ID", "SCROLL_NODE", "SCROLL_TO_TEXT",
-        "WAIT_UNTIL", "PINCH", "DRAG", "SCREENSHOT"
+        "CLICK_ID", "SCROLL_TO_TEXT", "WAIT_UNTIL", "PINCH", "DRAG", "SCREENSHOT"
     )
 
     private fun action(body: String): Pair<Int, String> {
-        val obj = parseBodyObj(body) ?: return 400 to errorJson("invalid JSON body")
+        val obj = parseBodyObj(body) ?: return 400 to errorJson("invalid JSON body", "bad_request")
         val parsed = parseCommand(obj)
-        val cmd = parsed.cmd ?: return 400 to errorJson(parsed.error ?: "invalid action")
+        histAction.set(parsed.kind.ifEmpty { "-" })
+        val cmd = parsed.cmd
+            ?: return 400 to errorJson(parsed.error ?: "invalid action", "bad_request")
         if (parsed.kind == "SCREENSHOT") return screenshotResponse()
         if ((requiresDevice(cmd.action) || parsed.kind in newKinds) && device == null) {
-            return 409 to errorJson("accessibility service not running")
+            return 409 to errorJson("accessibility service not running", "no_accessibility")
         }
         return 200 to execute(cmd, parsed.kind, parsed.ext).toJson()
     }
 
     private fun batch(body: String): Pair<Int, String> {
-        val obj = parseBodyObj(body) ?: return 400 to errorJson("invalid JSON body")
-        val list = Json.asList(obj["actions"]) ?: return 400 to errorJson("missing actions array")
+        histAction.set("BATCH")
+        val obj = parseBodyObj(body) ?: return 400 to errorJson("invalid JSON body", "bad_request")
+        val list = Json.asList(obj["actions"]) ?: return 400 to errorJson("missing actions array", "bad_request")
         val stopOnError = Json.asBool(obj["stopOnError"], false)
+        val dropped = (list.size - Limits.MAX_BATCH_ACTIONS).coerceAtLeast(0)
+        val truncated = dropped > 0
         val results = ArrayList<ActionResult>()
-        for (item in list.take(Limits.MAX_BATCH_ACTIONS)) {
-            val m = Json.asObj(item)
-            val r: ActionResult = if (m == null) {
-                ActionResult(false, "unknown", "invalid action entry")
-            } else {
-                val parsed = parseCommand(m)
-                parsed.cmd?.let { execute(it, parsed.kind, parsed.ext) }
-                    ?: ActionResult(false, parsed.rawAction.ifEmpty { "unknown" }, parsed.error ?: "unknown action")
+        synchronized(uiLock) {
+            for (item in list.take(Limits.MAX_BATCH_ACTIONS)) {
+                val m = Json.asObj(item)
+                val r: ActionResult = if (m == null) {
+                    ActionResult(false, "unknown", "invalid action entry", errorKind = "bad_request")
+                } else {
+                    val parsed = parseCommand(m)
+                    parsed.cmd?.let { execute(it, parsed.kind, parsed.ext) }
+                        ?: ActionResult(
+                            false,
+                            parsed.kind.ifEmpty { parsed.rawAction.ifEmpty { "unknown" } },
+                            parsed.error ?: "unknown action",
+                            errorKind = "bad_request"
+                        )
+                }
+                results.add(r)
+                if (stopOnError && !r.ok) break
             }
-            results.add(r)
-            if (stopOnError && !r.ok) break
         }
         val ok = results.all { it.ok }
-        return 200 to "{\"ok\":$ok,\"results\":[${results.joinToString(",") { it.toJson() }}]}"
+        return 200 to "{\"ok\":$ok,\"results\":[${results.joinToString(",") { it.toJson() }}],\"truncated\":$truncated,\"dropped\":$dropped}"
     }
 
     private data class ExtReq(
@@ -407,19 +487,18 @@ class ActionDispatcher(
             "PACKAGE" -> RemoteAction.PACKAGE
             "WAIT" -> RemoteAction.WAIT
             "SHELL" -> RemoteAction.SHELL
-            // v0.2 actions present in the frozen enum.
+            // v0.2/v0.3 actions in the frozen enum.
             "CLICK_TEXT" -> RemoteAction.CLICK_TEXT
             "CLICK_DESC" -> RemoteAction.CLICK_DESC
+            "CLICK_ID" -> RemoteAction.CLICK_ID
             "SCROLL_NODE" -> RemoteAction.SCROLL_NODE
-            "BATCH_OPEN", "BATCH_CLOSE" -> RemoteAction.WAIT
-            "SCREENSHOT", "SCREENSHOT_PATH" -> RemoteAction.SCREENSHOT_PATH
-            // v0.2 actions not (yet) in the frozen enum: placeholder
-            // values, the canonical name travels in ParsedCommand.kind.
-            "CLICK_ID" -> RemoteAction.FIND
-            "SCROLL_TO_TEXT" -> RemoteAction.SWIPE
-            "WAIT_UNTIL", "WAIT_UNTIL_TEXT", "WAIT_UNTIL_PACKAGE", "WAIT_FOR" -> RemoteAction.WAIT
-            "PINCH" -> RemoteAction.SWIPE
-            "DRAG" -> RemoteAction.SWIPE
+            "SCROLL_TO_TEXT" -> RemoteAction.SCROLL_TO_TEXT
+            "WAIT_UNTIL", "WAIT_UNTIL_TEXT", "WAIT_UNTIL_PACKAGE", "WAIT_FOR" -> RemoteAction.WAIT_UNTIL
+            "PINCH" -> RemoteAction.PINCH
+            "DRAG" -> RemoteAction.DRAG
+            "BATCH_OPEN" -> RemoteAction.BATCH_OPEN
+            "BATCH_CLOSE" -> RemoteAction.BATCH_CLOSE
+            "SCREENSHOT", "SCREENSHOT_PATH" -> RemoteAction.SCREENSHOT
             else -> try { RemoteAction.valueOf(n) } catch (e: IllegalArgumentException) { null }
         }
     }
@@ -449,20 +528,77 @@ class ActionDispatcher(
 
         // Relative coordinates (0..1 fractions of screen size): convert
         // to absolute pixels here, before any tap/swipe/drag executes.
+        // rel keys are VALUES not only booleans: xRel:true keeps the old
+        // flag form; a numeric xRel (0..1) means x is a relative fraction
+        // (and may itself carry the coordinate when x is absent).
         val st: DeviceStatus? = try { device?.status() } catch (t: Throwable) { null }
         val screenW = st?.screenWidth ?: 0
         val screenH = st?.screenHeight ?: 0
         val relAll = Json.asBool(present("rel", "relative", "relativeCoords"), false)
-        fun relVal(v: Float, dim: Int, vararg relKeys: String): Float {
-            val explicit = present(*relKeys)
-            val useRel = if (explicit != null) Json.asBool(explicit, false) else relAll
-            if (!useRel || dim <= 0) return v
-            return v.coerceIn(0f, 1f) * dim.toFloat()
+        fun numeric(v: Any?): Float? = when (v) {
+            is Number -> v.toFloat()
+            is String -> v.trim().toFloatOrNull()
+            else -> null
         }
-        val absX = relVal(Json.asFloat(present("x", "x1"), 0f), screenW, "xRel", "xRelative")
-        val absY = relVal(Json.asFloat(present("y", "y1"), 0f), screenH, "yRel", "yRelative")
-        val absX2 = relVal(Json.asFloat(present("x2", "toX"), 0f), screenW, "x2Rel", "x2Relative")
-        val absY2 = relVal(Json.asFloat(present("y2", "toY"), 0f), screenH, "y2Rel", "y2Relative")
+
+        fun scaled(v: Float, dim: Int, useRel: Boolean): Float =
+            if (useRel && dim > 0) v.coerceIn(0f, 1f) * dim.toFloat() else v
+
+        // Returns (value, present, error).
+        fun resolveCoord(rawKeys: List<String>, relKeys: List<String>, dim: Int): Triple<Float, Boolean, String?> {
+            val raw = present(*rawKeys.toTypedArray())
+            val explicit = present(*relKeys.toTypedArray())
+            if (explicit != null) {
+                val boolExplicit: Boolean? = when (explicit) {
+                    is Boolean -> explicit
+                    is String -> when {
+                        explicit.equals("true", ignoreCase = true) -> true
+                        explicit.equals("false", ignoreCase = true) -> false
+                        else -> null
+                    }
+                    else -> null
+                }
+                if (boolExplicit != null) {
+                    if (raw == null) return Triple(0f, false, null)
+                    val num = numeric(raw) ?: return Triple(0f, false, null)
+                    return Triple(scaled(num, dim, boolExplicit), true, null)
+                }
+                val relNum = numeric(explicit)
+                if (relNum == null || relNum < 0f || relNum > 1f) {
+                    return Triple(
+                        0f, raw != null,
+                        "invalid relative coordinate: ${relKeys[0]} must be a number in 0..1"
+                    )
+                }
+                if (raw != null) {
+                    val rawNum = numeric(raw)
+                    if (rawNum != null && rawNum in 0f..1f) {
+                        return Triple(scaled(rawNum, dim, true), true, null)
+                    }
+                    return Triple(scaled(relNum, dim, true), true, null)
+                }
+                return Triple(scaled(relNum, dim, true), true, null)
+            }
+            if (raw == null) return Triple(0f, false, null)
+            val num = numeric(raw) ?: return Triple(0f, false, null)
+            return Triple(scaled(num, dim, relAll), true, null)
+        }
+
+        val (absX, hasX, xErr) = resolveCoord(listOf("x", "x1"), listOf("xRel", "xRelative"), screenW)
+        val (absY, hasY, yErr) = resolveCoord(listOf("y", "y1"), listOf("yRel", "yRelative"), screenH)
+        val (absX2, hasX2, x2Err) = resolveCoord(listOf("x2", "toX"), listOf("x2Rel", "x2Relative"), screenW)
+        val (absY2, hasY2, y2Err) = resolveCoord(listOf("y2", "toY"), listOf("y2Rel", "y2Relative"), screenH)
+        val coordErr = xErr ?: yErr ?: x2Err ?: y2Err
+        if (coordErr != null) return ParsedCommand(null, coordErr, raw, kind, ExtReq())
+        if ((kind == "TAP" || kind == "LONG_PRESS" || kind == "DOUBLE_TAP") && !(hasX && hasY)) {
+            return ParsedCommand(null, "missing coordinates: x,y required", raw, kind, ExtReq())
+        }
+        if ((kind == "SWIPE" || kind == "DRAG") && !(hasX && hasY)) {
+            return ParsedCommand(null, "missing coordinates: x,y required", raw, kind, ExtReq())
+        }
+        if ((kind == "SWIPE" || kind == "DRAG") && !(hasX2 && hasY2)) {
+            return ParsedCommand(null, "missing coordinates: x2,y2 required", raw, kind, ExtReq())
+        }
 
         val durationSource = present("durationMs", "duration")
         val waitSource = present("waitMs", "wait")
@@ -504,108 +640,41 @@ class ActionDispatcher(
     private fun elapsedSince(startNs: Long): Long =
         ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(0L)
 
-    // Executes with repeats (1..20, stop on first failure). In-batch
-    // execution is sequential by design; parallelism is across requests.
-    // The v0.2 kinds loop internally (steps/maxSwipes), so repeats=1.
+    // Executes with repeats (1..20, stop on first failure) ONLY for
+    // TAP/LONG_PRESS/DOUBLE_TAP/SWIPE/TYPE_TEXT/SET_TEXT; all other kinds
+    // force repeats=1 (they loop internally or must not double-run).
+    // UI kinds run under uiLock; SHELL/WAIT/STATUS/SCREENSHOT do not.
     private fun execute(cmd: RemoteCommand, kind: String, ext: ExtReq): ActionResult {
         val startNs = System.nanoTime()
-        val repeats = if (kind in newKinds) 1 else cmd.repeats.coerceIn(1, 20)
-        var last: ActionResult? = null
-        try {
-            for (i in 0 until repeats) {
-                last = executeOnce(cmd, kind, ext)
-                if (!last.ok) break
+        val repeatable = kind == "TAP" || kind == "LONG_PRESS" || kind == "DOUBLE_TAP" ||
+            kind == "SWIPE" || kind == "TYPE_TEXT" || kind == "SET_TEXT"
+        val repeats = if (repeatable) cmd.repeats.coerceIn(1, 20) else 1
+        fun runLoop(): ActionResult {
+            var last: ActionResult? = null
+            try {
+                for (i in 0 until repeats) {
+                    last = executeOnce(cmd, kind, ext)
+                    if (!last.ok) break
+                }
+            } catch (t: Throwable) {
+                if (t is InterruptedException) Thread.currentThread().interrupt()
+                return ActionResult(
+                    false, kind.ifEmpty { cmd.action.name },
+                    t.message ?: t.javaClass.simpleName,
+                    durationMs = elapsedSince(startNs), errorKind = "internal"
+                )
             }
-        } catch (t: Throwable) {
-            if (t is InterruptedException) Thread.currentThread().interrupt()
-            return ActionResult(false, kind.ifEmpty { cmd.action.name }, t.message ?: t.javaClass.simpleName, durationMs = elapsedSince(startNs))
+            val r = last ?: ActionResult(
+                false, kind.ifEmpty { cmd.action.name }, "no result", errorKind = "internal"
+            )
+            return r.copy(durationMs = elapsedSince(startNs))
         }
-        val r = last ?: ActionResult(false, kind.ifEmpty { cmd.action.name }, "no result")
-        return r.copy(durationMs = elapsedSince(startNs))
+        val isUi = kind != "SHELL" && kind != "WAIT" && kind != "STATUS" && kind != "SCREENSHOT"
+        return if (isUi) synchronized(uiLock) { runLoop() } else runLoop()
     }
 
     private fun noDevice(actionName: String): ActionResult =
-        ActionResult(false, actionName, "accessibility service not running")
-
-    // ── Extended-service capability (reflection) ───────────────────────
-    // The real AgentAccessibilityService may grow clickNode/scrollNode/
-    // scrollToText/pinch/drag/waitUntilText/waitUntilPackage. Those are
-    // not declared in the frozen DeviceFacade contract, so call them by
-    // reflection when (and only when) device is that service: absent
-    // method or type mismatch -> (false, null) and the caller falls back
-    // to plain DeviceFacade calls. First=true means "method was invoked"
-    // (second is its return value, false/null on throw).
-
-    private fun callExtended(
-        d: DeviceFacade,
-        names: List<String>,
-        argSets: List<List<Any?>>
-    ): Pair<Boolean, Any?> {
-        if (d !is AgentAccessibilityService) return false to null
-        for (name in names) {
-            val methods = gatherMethods(d.javaClass, name)
-            if (methods.isEmpty()) continue
-            for (args in argSets) {
-                for (m in methods) {
-                    if (m.parameterCount != args.size) continue
-                    val conv = convertArgs(m.parameterTypes, args) ?: continue
-                    return try {
-                        m.isAccessible = true
-                        true to m.invoke(d, *conv)
-                    } catch (t: Throwable) {
-                        true to null
-                    }
-                }
-            }
-        }
-        return false to null
-    }
-
-    private fun gatherMethods(cls: Class<*>, name: String): List<Method> {
-        val out = ArrayList<Method>()
-        var c: Class<*>? = cls
-        while (c != null) {
-            for (m in c.declaredMethods) if (m.name == name && !out.contains(m)) out.add(m)
-            c = c.superclass
-        }
-        for (m in cls.methods) if (m.name == name && !out.contains(m)) out.add(m)
-        return out
-    }
-
-    private fun convertArgs(params: Array<Class<*>>, args: List<Any?>): Array<Any?>? {
-        if (params.size != args.size) return null
-        val out = arrayOfNulls<Any>(params.size)
-        for (i in params.indices) {
-            val p = params[i]
-            val a = args[i]
-            if (a == null) {
-                if (p.isPrimitive) return null
-                out[i] = null
-                continue
-            }
-            when {
-                p == String::class.java -> out[i] = a.toString()
-                p == Boolean::class.javaPrimitiveType || p == java.lang.Boolean::class.java ->
-                    out[i] = a as? Boolean ?: return null
-                p == Int::class.javaPrimitiveType || p == java.lang.Integer::class.java ->
-                    out[i] = (a as? Number)?.toInt() ?: return null
-                p == Long::class.javaPrimitiveType || p == java.lang.Long::class.java ->
-                    out[i] = (a as? Number)?.toLong() ?: return null
-                p == Float::class.javaPrimitiveType || p == java.lang.Float::class.java ->
-                    out[i] = (a as? Number)?.toFloat() ?: return null
-                p == Double::class.javaPrimitiveType || p == java.lang.Double::class.java ->
-                    out[i] = (a as? Number)?.toDouble() ?: return null
-                p.isInstance(a) -> out[i] = a
-                else -> return null
-            }
-        }
-        return out
-    }
-
-    private fun extBool(d: DeviceFacade, names: List<String>, argSets: List<List<Any?>>): Boolean {
-        val (found, value) = callExtended(d, names, argSets)
-        return found && value == true
-    }
+        ActionResult(false, actionName, "accessibility service not running", errorKind = "no_accessibility")
 
     // ── Fallback helpers for the v0.2 kinds ────────────────────────────
 
@@ -613,17 +682,19 @@ class ActionDispatcher(
         val blank = q.text.isNullOrBlank() && q.textContains.isNullOrBlank() &&
             q.contentDesc.isNullOrBlank() && q.contentDescContains.isNullOrBlank() &&
             q.resourceId.isNullOrBlank() && q.resourceIdContains.isNullOrBlank()
-        if (blank) return ActionResult(false, kind, "missing $label")
+        if (blank) return ActionResult(false, kind, "missing $label", errorKind = "bad_request")
         val query = q.copy(clickableOnly = false, maxResults = q.maxResults.coerceAtLeast(20))
         val matches: List<UiNode> = try {
             d.find(query)
         } catch (t: Throwable) {
-            return ActionResult(false, kind, "find failed: ${t.message ?: t.javaClass.simpleName}")
+            return ActionResult(
+                false, kind, "find failed: ${t.message ?: t.javaClass.simpleName}", errorKind = "internal"
+            )
         }
         val node = matches.firstOrNull { it.clickable } ?: matches.firstOrNull()
-            ?: return ActionResult(false, kind, "not found: $label", mapOf("count" to "0"))
+            ?: return ActionResult(false, kind, "not found: $label", mapOf("count" to "0"), errorKind = "not_found")
         if (node.bounds.isEmpty()) {
-            return ActionResult(false, kind, "empty bounds for: $label")
+            return ActionResult(false, kind, "empty bounds for: $label", errorKind = "not_found")
         }
         val cx = node.bounds.centerX().toFloat()
         val cy = node.bounds.centerY().toFloat()
@@ -638,7 +709,8 @@ class ActionDispatcher(
                 "y" to cy.toString(),
                 "clickable" to node.clickable.toString(),
                 "count" to matches.size.toString()
-            )
+            ),
+            errorKind = if (ok) "" else "device_false"
         )
     }
 
@@ -671,11 +743,34 @@ class ActionDispatcher(
         val name = kind.ifEmpty { cmd.action.name }
         val d = device
 
-        fun res(ok: Boolean, message: String = "", data: Map<String, String> = emptyMap()): ActionResult =
-            ActionResult(ok, name, message, data)
+        fun res(
+            ok: Boolean, message: String = "", data: Map<String, String> = emptyMap(),
+            errorKind: String = ""
+        ): ActionResult =
+            ActionResult(ok, name, message, data, errorKind = if (ok) "" else errorKind)
 
         fun boolRes(ok: Boolean, label: String): ActionResult =
-            res(ok, if (ok) "" else "$label returned false")
+            res(ok, if (ok) "" else "$label returned false", errorKind = "device_false")
+
+        fun clickDirect(dd: DeviceFacade, q: FindQuery, label: String): ActionResult {
+            val (cok, node) = try { dd.clickNodeResult(q) } catch (t: Throwable) { false to null }
+            if (cok && node != null) {
+                val cx = node.bounds.centerX().toFloat()
+                val cy = node.bounds.centerY().toFloat()
+                return res(
+                    true, "", mapOf(
+                        "text" to node.text,
+                        "desc" to node.contentDesc,
+                        "id" to node.resourceId,
+                        "x" to cx.toString(),
+                        "y" to cy.toString(),
+                        "clickable" to node.clickable.toString(),
+                        "count" to "1"
+                    )
+                )
+            }
+            return clickByQuery(dd, name, q, label)
+        }
 
         return when (name) {
             "TAP" -> if (d == null) noDevice(name) else boolRes(d.tap(cmd.x, cmd.y), "tap")
@@ -696,14 +791,17 @@ class ActionDispatcher(
             "LAUNCH", "PACKAGE" ->
                 if (d == null) noDevice(name) else boolRes(d.launch(cmd.packageName), "launch")
             "BATCH_OPEN", "BATCH_CLOSE" ->
-                res(true, "use /batch (POST /batch runs actions sequentially)")
+                res(
+                    false, "stateful batch not supported; use /batch with actions array",
+                    errorKind = "unsupported"
+                )
             "WAIT" -> {
                 Thread.sleep(cmd.waitMs.coerceIn(0L, 10_000L))
                 res(true)
             }
             "SHELL" -> {
                 if (cmd.shellCommand.isBlank()) {
-                    res(false, "empty shell command")
+                    res(false, "empty shell command", errorKind = "bad_request")
                 } else {
                     val r = shell.exec(
                         cmd.shellCommand,
@@ -719,7 +817,8 @@ class ActionDispatcher(
                             "exitCode" to r.exitCode.toString(),
                             "timedOut" to r.timedOut.toString(),
                             "via" to r.via
-                        )
+                        ),
+                        errorKind = "shell_error"
                     )
                 }
             }
@@ -744,46 +843,32 @@ class ActionDispatcher(
             "CLICK_TEXT" ->
                 if (d == null) noDevice(name) else {
                     val q = cmd.query ?: FindQuery(text = cmd.text)
-                    if (extBool(d, listOf("clickNode", "clickText", "clickByQuery"),
-                            listOf(listOf<Any?>(q), listOf<Any?>(cmd.text)))) {
-                        res(true, "", mapOf("via" to "extended"))
-                    } else {
-                        clickByQuery(d, name, q, "text=${q.text ?: q.textContains ?: cmd.text}")
-                    }
+                    clickDirect(d, q, "text=${q.text ?: q.textContains ?: cmd.text}")
                 }
             "CLICK_DESC" ->
                 if (d == null) noDevice(name) else {
                     val q = cmd.query ?: FindQuery(contentDesc = cmd.text)
-                    if (extBool(d, listOf("clickNode", "clickDesc", "clickByQuery"),
-                            listOf(listOf<Any?>(q), listOf<Any?>(cmd.text)))) {
-                        res(true, "", mapOf("via" to "extended"))
-                    } else {
-                        clickByQuery(d, name, q, "desc=${q.contentDesc ?: q.contentDescContains ?: cmd.text}")
-                    }
+                    clickDirect(d, q, "desc=${q.contentDesc ?: q.contentDescContains ?: cmd.text}")
                 }
             "CLICK_ID" ->
                 if (d == null) noDevice(name) else {
                     val q = cmd.query ?: FindQuery(resourceId = cmd.text)
-                    if (extBool(d, listOf("clickNode", "clickId", "clickByQuery"),
-                            listOf(listOf<Any?>(q), listOf<Any?>(cmd.text)))) {
-                        res(true, "", mapOf("via" to "extended"))
-                    } else {
-                        clickByQuery(d, name, q, "id=${q.resourceId ?: q.resourceIdContains ?: cmd.text}")
-                    }
+                    clickDirect(d, q, "id=${q.resourceId ?: q.resourceIdContains ?: cmd.text}")
                 }
             "SCROLL_NODE" ->
                 if (d == null) noDevice(name) else {
-                    if (extBool(d, listOf("scrollNode", "scroll"),
-                            listOf(
-                                listOf<Any?>(ext.forward, ext.steps),
-                                listOf<Any?>(ext.forward),
-                                listOf<Any?>(ext.steps)
-                            ))) {
-                        res(true, "", mapOf("via" to "extended", "steps" to ext.steps.toString()))
+                    val direct = try {
+                        d.scrollNode2(cmd.query ?: FindQuery(), ext.forward, ext.steps)
+                    } catch (t: Throwable) { false }
+                    if (direct) {
+                        res(
+                            true, "",
+                            mapOf("steps" to ext.steps.toString(), "forward" to ext.forward.toString())
+                        )
                     } else {
                         val (w, h) = screenSize(d)
                         if (w <= 0 || h <= 0) {
-                            res(false, "screen size unknown")
+                            res(false, "screen size unknown", errorKind = "device_false")
                         } else {
                             var done = 0
                             var failed = false
@@ -791,8 +876,11 @@ class ActionDispatcher(
                                 if (!centerSwipeOnce(d, ext.forward, ext.horizontal)) { failed = true; break }
                                 done++
                             }
-                            res(!failed, if (failed) "swipe returned false" else "",
-                                mapOf("steps" to done.toString(), "forward" to ext.forward.toString()))
+                            res(
+                                !failed, if (failed) "swipe returned false" else "",
+                                mapOf("steps" to done.toString(), "forward" to ext.forward.toString()),
+                                errorKind = "device_false"
+                            )
                         }
                     }
                 }
@@ -800,13 +888,9 @@ class ActionDispatcher(
                 if (d == null) noDevice(name) else {
                     val target = cmd.query?.text ?: cmd.query?.textContains ?: cmd.text
                     if (target.isNullOrBlank()) {
-                        res(false, "missing text")
-                    } else if (extBool(d, listOf("scrollToText"),
-                            listOf(
-                                listOf<Any?>(target, ext.maxSwipes),
-                                listOf<Any?>(target)
-                            ))) {
-                        res(true, "", mapOf("via" to "extended", "text" to target))
+                        res(false, "missing text", errorKind = "bad_request")
+                    } else if (try { d.scrollToText2(target, ext.maxSwipes) } catch (t: Throwable) { false }) {
+                        res(true, "", mapOf("text" to target))
                     } else {
                         val q = FindQuery(textContains = target, maxResults = 20)
                         var swipes = 0
@@ -821,10 +905,16 @@ class ActionDispatcher(
                         }
                         when {
                             found -> res(true, "", mapOf("text" to target, "swipes" to swipes.toString()))
-                            failed -> res(false, "swipe returned false",
-                                mapOf("text" to target, "swipes" to swipes.toString()))
-                            else -> res(false, "text not found after $swipes swipes: $target",
-                                mapOf("text" to target, "swipes" to swipes.toString()))
+                            failed -> res(
+                                false, "swipe returned false",
+                                mapOf("text" to target, "swipes" to swipes.toString()),
+                                errorKind = "device_false"
+                            )
+                            else -> res(
+                                false, "text not found after $swipes swipes: $target",
+                                mapOf("text" to target, "swipes" to swipes.toString()),
+                                errorKind = "not_found"
+                            )
                         }
                     }
                 }
@@ -835,17 +925,17 @@ class ActionDispatcher(
                     val hasText = !textP.isNullOrBlank()
                     val hasPkg = pkgP.isNotBlank()
                     when {
-                        !hasText && !hasPkg -> res(false, "missing text/package condition")
-                        hasText && !hasPkg && extBool(d, listOf("waitUntilText"),
-                                listOf(
-                                    listOf<Any?>(textP, ext.timeoutMs, ext.pollMs),
-                                    listOf<Any?>(textP, ext.timeoutMs)
-                                )) -> res(true, "", mapOf("via" to "extended", "text" to textP.orEmpty()))
-                        hasPkg && !hasText && extBool(d, listOf("waitUntilPackage"),
-                                listOf(
-                                    listOf<Any?>(pkgP, ext.timeoutMs, ext.pollMs),
-                                    listOf<Any?>(pkgP, ext.timeoutMs)
-                                )) -> res(true, "", mapOf("via" to "extended", "package" to pkgP))
+                        !hasText && !hasPkg -> res(
+                            false, "missing text/package condition", errorKind = "bad_request"
+                        )
+                        hasText && !hasPkg && (try {
+                            d.waitUntilText2(textP.orEmpty(), ext.timeoutMs, ext.pollMs)
+                        } catch (t: Throwable) { false }) ->
+                            res(true, "", mapOf("text" to textP.orEmpty(), "package" to pkgP))
+                        hasPkg && !hasText && (try {
+                            d.waitUntilPackage2(pkgP, ext.timeoutMs, ext.pollMs)
+                        } catch (t: Throwable) { false }) ->
+                            res(true, "", mapOf("text" to textP.orEmpty(), "package" to pkgP))
                         else -> {
                             val deadline = System.nanoTime() + ext.timeoutMs.coerceAtLeast(0L) * 1_000_000L
                             var ok = false
@@ -872,42 +962,39 @@ class ActionDispatcher(
                                     "text" to textP.orEmpty(), "package" to pkgP, "polls" to polls.toString()
                                 ))
                             } else {
-                                res(false, "timeout waiting for text=${textP.orEmpty()} package=$pkgP",
+                                res(
+                                    false, "timeout waiting for text=${textP.orEmpty()} package=$pkgP",
                                     mapOf(
                                         "text" to textP.orEmpty(), "package" to pkgP, "polls" to polls.toString()
-                                    ))
+                                    ),
+                                    errorKind = "timeout"
+                                )
                             }
                         }
                     }
                 }
             "PINCH" ->
                 if (d == null) noDevice(name) else {
-                    if (extBool(d, listOf("pinch"),
-                            listOf(
-                                listOf<Any?>(cmd.x, cmd.y, ext.scale, cmd.durationMs),
-                                listOf<Any?>(cmd.x, cmd.y, ext.scale),
-                                listOf<Any?>(cmd.x, cmd.y, ext.scale, cmd.durationMs.toInt())
-                            ))) {
-                        res(true, "", mapOf("via" to "extended"))
+                    if (try { d.pinch2(cmd.x, cmd.y, ext.scale, cmd.durationMs) } catch (t: Throwable) { false }) {
+                        res(true, "", mapOf("scale" to ext.scale.toString()))
                     } else {
-                        res(false, "pinch requires updated service")
+                        res(false, "pinch requires updated service", errorKind = "unsupported")
                     }
                 }
             "DRAG" ->
                 if (d == null) noDevice(name) else {
-                    if (extBool(d, listOf("drag", "dragPath"),
-                            listOf(
-                                listOf<Any?>(cmd.x, cmd.y, cmd.x2, cmd.y2, cmd.durationMs),
-                                listOf<Any?>(cmd.x, cmd.y, cmd.x2, cmd.y2),
-                                listOf<Any?>(cmd.x, cmd.y, cmd.x2, cmd.y2, ext.holdMs, cmd.durationMs)
-                            ))) {
-                        res(true, "", mapOf("via" to "extended"))
+                    if (try {
+                        d.drag2(cmd.x, cmd.y, cmd.x2, cmd.y2, ext.holdMs, cmd.durationMs)
+                    } catch (t: Throwable) { false }) {
+                        res(true)
                     } else {
-                        // Approximation only: hold, then swipe. Still reports
-                        // failure honestly, per contract.
                         try { d.longPress(cmd.x, cmd.y, ext.holdMs) } catch (t: Throwable) { }
                         try { d.swipe(cmd.x, cmd.y, cmd.x2, cmd.y2, cmd.durationMs) } catch (t: Throwable) { }
-                        res(false, "drag requires updated service (approximated with long-press + swipe)")
+                        res(
+                            false,
+                            "drag requires updated service (approximated with long-press + swipe)",
+                            errorKind = "unsupported"
+                        )
                     }
                 }
             "SCREENSHOT" -> {
@@ -916,7 +1003,10 @@ class ActionDispatcher(
                 val shot = captureScreenshot()
                 val bytes = shot.bytes
                 if (bytes == null) {
-                    res(false, shot.error ?: "screenshot unavailable")
+                    res(
+                        false, shot.error ?: "screenshot unavailable (API30+/service)",
+                        errorKind = "unsupported"
+                    )
                 } else {
                     res(true, "", mapOf(
                         "encoding" to "base64",
@@ -944,63 +1034,14 @@ class ActionDispatcher(
         val unavailable = "screenshot via accessibility requires API30+ / not available"
         return try {
             if (Build.VERSION.SDK_INT < 30) return ShotResult(null, unavailable)
-            val svc = (device as? AgentAccessibilityService) ?: AgentAccessibilityService.instance
+            val target = device ?: AgentAccessibilityService.instance
                 ?: return ShotResult(null, unavailable)
-            val latch = CountDownLatch(1)
-            val bytesRef = AtomicReference<ByteArray?>()
-            val errRef = AtomicReference<String?>()
-            val executor = Executors.newSingleThreadExecutor { r ->
-                Thread(r, "agenthub-screenshot").apply { isDaemon = true }
-            }
-            try {
-                svc.takeScreenshot(
-                    Display.DEFAULT_DISPLAY,
-                    executor,
-                    object : AccessibilityService.TakeScreenshotCallback {
-                        override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
-                            try {
-                                val hb = result.hardwareBuffer
-                                val bmp: Bitmap? = try {
-                                    Bitmap.wrapHardwareBuffer(hb, result.colorSpace)
-                                } finally {
-                                    try { hb.close() } catch (t: Throwable) { }
-                                }
-                                if (bmp == null) {
-                                    errRef.set("screenshot conversion failed")
-                                } else {
-                                    val baos = ByteArrayOutputStream()
-                                    val compressed = bmp.compress(Bitmap.CompressFormat.PNG, 100, baos)
-                                    try { bmp.recycle() } catch (t: Throwable) { }
-                                    if (compressed) bytesRef.set(baos.toByteArray())
-                                    else errRef.set("screenshot compression failed")
-                                }
-                            } catch (t: Throwable) {
-                                errRef.set("screenshot conversion failed: ${t.message ?: t.javaClass.simpleName}")
-                            } finally {
-                                latch.countDown()
-                            }
-                        }
-
-                        override fun onFailure(errorCode: Int) {
-                            errRef.set("$unavailable (takeScreenshot failed: $errorCode)")
-                            latch.countDown()
-                        }
-                    }
-                )
-                val done = latch.await(5, TimeUnit.SECONDS)
-                if (!done) {
-                    ShotResult(null, "$unavailable (timeout)")
-                } else {
-                    val bytes = bytesRef.get()
-                    when {
-                        bytes == null -> ShotResult(null, errRef.get() ?: unavailable)
-                        bytes.size > Limits.MAX_SCREENSHOT_BYTES ->
-                            ShotResult(null, "screenshot too large: ${bytes.size} bytes exceeds limit ${Limits.MAX_SCREENSHOT_BYTES}")
-                        else -> ShotResult(bytes, null)
-                    }
-                }
-            } finally {
-                executor.shutdownNow()
+            val bytes = try { target.screenshotBytes() } catch (t: Throwable) { null }
+                ?: return ShotResult(null, unavailable)
+            if (bytes.size > Limits.MAX_SCREENSHOT_BYTES) {
+                ShotResult(null, "screenshot too large: ${bytes.size} bytes exceeds limit ${Limits.MAX_SCREENSHOT_BYTES}")
+            } else {
+                ShotResult(bytes, null)
             }
         } catch (t: Throwable) {
             if (t is InterruptedException) Thread.currentThread().interrupt()
@@ -1013,7 +1054,7 @@ class ActionDispatcher(
         val bytes = shot.bytes
         if (bytes == null) {
             val msg = shot.error ?: "screenshot via accessibility requires API30+ / not available"
-            return 409 to Json.obj("ok" to false, "error" to msg, "action" to "SCREENSHOT")
+            return 409 to Json.obj("ok" to false, "error" to msg, "action" to "SCREENSHOT", "errorKind" to "unsupported")
         }
         val b64 = encodeBase64(bytes)
         val body = buildString {

@@ -253,9 +253,10 @@ class ModelsTest {
         assertEquals(
             listOf(
                 "TAP", "LONG_PRESS", "DOUBLE_TAP", "SWIPE", "TYPE_TEXT", "KEY",
-                "CLICK_TEXT", "CLICK_DESC", "FIND", "DUMP", "LAUNCH", "PACKAGE",
-                "SHELL", "SCREENSHOT_PATH", "WAIT", "BATCH_OPEN", "BATCH_CLOSE",
-                "GLOBAL", "SET_TEXT", "SCROLL_NODE", "STATUS"
+                "CLICK_TEXT", "CLICK_DESC", "CLICK_ID", "FIND", "DUMP", "LAUNCH", "PACKAGE",
+                "SHELL", "SCREENSHOT_PATH", "SCREENSHOT", "WAIT", "BATCH_OPEN", "BATCH_CLOSE",
+                "GLOBAL", "SET_TEXT", "SCROLL_NODE", "SCROLL_TO_TEXT", "WAIT_UNTIL",
+                "PINCH", "DRAG", "STATUS"
             ),
             RemoteAction.values().map { it.name }
         )

@@ -52,7 +52,11 @@ data class ActionResult(
     val action: String,
     val message: String = "",
     val data: Map<String, String> = emptyMap(),
-    val durationMs: Long = 0
+    val durationMs: Long = 0,
+    /** Stable machine-readable failure class: "" on success,
+     *  otherwise one of not_found | no_accessibility | bad_request |
+     *  unsupported | timeout | shell_error | device_false | internal. */
+    val errorKind: String = ""
 )
 
 data class ShellResult(
@@ -84,9 +88,10 @@ data class DeviceStatus(
 
 enum class RemoteAction {
     TAP, LONG_PRESS, DOUBLE_TAP, SWIPE, TYPE_TEXT, KEY,
-    CLICK_TEXT, CLICK_DESC, FIND, DUMP, LAUNCH, PACKAGE,
-    SHELL, SCREENSHOT_PATH, WAIT, BATCH_OPEN, BATCH_CLOSE,
-    GLOBAL, SET_TEXT, SCROLL_NODE, STATUS
+    CLICK_TEXT, CLICK_DESC, CLICK_ID, FIND, DUMP, LAUNCH, PACKAGE,
+    SHELL, SCREENSHOT_PATH, SCREENSHOT, WAIT, BATCH_OPEN, BATCH_CLOSE,
+    GLOBAL, SET_TEXT, SCROLL_NODE, SCROLL_TO_TEXT, WAIT_UNTIL,
+    PINCH, DRAG, STATUS
 }
 
 data class RemoteCommand(
@@ -121,6 +126,15 @@ interface DeviceFacade {
     fun key(code: String): Boolean
     fun globalAction(name: String): Boolean
     fun launch(packageName: String): Boolean
+    // v0.3 extended ops (defaults keep FakeDevice in tests valid).
+    fun clickNodeResult(query: FindQuery): Pair<Boolean, UiNode?> = false to null
+    fun scrollNode2(query: FindQuery, forward: Boolean, steps: Int): Boolean = false
+    fun scrollToText2(text: String, maxSwipes: Int): Boolean = false
+    fun pinch2(cx: Float, cy: Float, scale: Float, durationMs: Long): Boolean = false
+    fun drag2(x1: Float, y1: Float, x2: Float, y2: Float, holdMs: Long, moveMs: Long): Boolean = false
+    fun waitUntilText2(text: String, timeoutMs: Long, pollMs: Long): Boolean = false
+    fun waitUntilPackage2(pkg: String, timeoutMs: Long, pollMs: Long): Boolean = false
+    fun screenshotBytes(): ByteArray? = null
 }
 
 interface ShellFacade {
@@ -135,6 +149,16 @@ object Limits {
     const val MAX_OUTPUT_CHARS = 32_000
     const val MAX_FIND_RESULTS = 200
     const val MAX_SCREENSHOT_BYTES = 8 * 1024 * 1024
+    const val AUTH_HEADER = "x-agenthub-token"
+    const val TOKEN_BYTES = 32
+}
+
+/** Constant-time token comparison (no early exit on mismatch). */
+fun tokenEquals(expected: String, actual: String?): Boolean {
+    if (actual == null || expected.length != actual.length) return false
+    var diff = 0
+    for (i in expected.indices) diff = diff or (expected[i].code xor actual[i].code)
+    return diff == 0
 }
 
 fun RectI.toJson(): String =
@@ -194,6 +218,10 @@ fun ActionResult.toJson(): String = buildString {
     append(",\"message\":")
     append(Json.str(message))
     append(",\"durationMs\":").append(durationMs)
+    if (errorKind.isNotEmpty()) {
+        append(",\"errorKind\":")
+        append(Json.str(errorKind))
+    }
     if (data.isNotEmpty()) {
         append(",\"data\":{")
         var first = true

@@ -1,0 +1,275 @@
+package dev.agenthub.server
+
+import dev.agenthub.core.DeviceFacade
+import dev.agenthub.core.DeviceStatus
+import dev.agenthub.core.FindQuery
+import dev.agenthub.core.Json
+import dev.agenthub.core.ShellFacade
+import dev.agenthub.core.ShellResult
+import dev.agenthub.core.UiNode
+import dev.agenthub.core.RectI
+import dev.agenthub.core.WindowInfo
+import dev.agenthub.core.findInTree
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertTrue
+import org.junit.Test
+
+// ActionDispatcher needs no Android runtime in these tests: device and shell
+// are the DeviceFacade / ShellFacade interfaces from Models.kt, context is
+// null (the Shizuku probe is skipped when context == null), and handle() is
+// the same (method, path, query, body) -> Pair<status, json> entry point the
+// socket layer calls.
+class DispatcherParseTest {
+
+    private class FakeDevice : DeviceFacade {
+        val events = ArrayList<String>()
+        var tapResult = true
+        var typeResult = true
+
+        val root = UiNode(
+            bounds = RectI(0, 0, 1080, 2400),
+            children = listOf(
+                UiNode(
+                    bounds = RectI(0, 100, 500, 200), text = "Sign in",
+                    resourceId = "com.example:id/sign_in",
+                    className = "android.widget.Button", clickable = true,
+                    children = listOf(
+                        UiNode(bounds = RectI(0, 100, 500, 200), text = "Sign in now")
+                    )
+                )
+            )
+        )
+        val window = WindowInfo(
+            packageName = "com.example", className = "MainActivity", title = "Home",
+            bounds = RectI(0, 0, 1080, 2400), nodes = listOf(root)
+        )
+
+        override fun status(): DeviceStatus = DeviceStatus(
+            accessibilityOn = true, screenWidth = 1080, screenHeight = 2400,
+            foregroundPackage = "com.example", foregroundClass = "MainActivity",
+            sdkInt = 35
+        )
+
+        override fun dumpTree(): WindowInfo = window
+        override fun find(query: FindQuery): List<UiNode> = findInTree(root, query)
+
+        override fun tap(x: Float, y: Float): Boolean {
+            events.add("tap:$x,$y"); return tapResult
+        }
+
+        override fun longPress(x: Float, y: Float, durationMs: Long): Boolean {
+            events.add("long_press:$x,$y,$durationMs"); return true
+        }
+
+        override fun doubleTap(x: Float, y: Float): Boolean {
+            events.add("double_tap:$x,$y"); return true
+        }
+
+        override fun swipe(x1: Float, y1: Float, x2: Float, y2: Float, durationMs: Long): Boolean {
+            events.add("swipe:$x1,$y1,$x2,$y2,$durationMs"); return true
+        }
+
+        override fun typeText(text: String): Boolean {
+            events.add("type:$text"); return typeResult
+        }
+
+        override fun setTextOnFocused(text: String): Boolean {
+            events.add("set_text:$text"); return true
+        }
+
+        override fun key(code: String): Boolean {
+            events.add("key:$code"); return true
+        }
+
+        override fun globalAction(name: String): Boolean {
+            events.add("global:$name"); return true
+        }
+
+        override fun launch(packageName: String): Boolean {
+            events.add("launch:$packageName"); return true
+        }
+    }
+
+    private class FakeShell : ShellFacade {
+        data class Call(val command: String, val timeoutMs: Long, val via: String)
+
+        val calls = ArrayList<Call>()
+        var result = ShellResult(stdout = "uid=2000(shell)\n", stderr = "", exitCode = 0, via = "local")
+
+        override fun exec(command: String, timeoutMs: Long, via: String): ShellResult {
+            calls.add(Call(command, timeoutMs, via))
+            return result
+        }
+    }
+
+    private val device = FakeDevice()
+    private val shell = FakeShell()
+    private val dispatcher = ActionDispatcher(
+        device = device, shell = shell, context = null,
+        startedAtMs = System.currentTimeMillis() - 5_000, port = 8712
+    )
+
+    private fun call(method: String, path: String, body: String = ""): Pair<Int, Map<String, Any?>?> {
+        val (status, text) = dispatcher.handle(method, path, emptyMap(), body)
+        return status to Json.asObj(Json.parse(text))
+    }
+
+    @Test
+    fun healthIs200Ok() {
+        val (status, body) = call("GET", "/health")
+        assertEquals(200, status)
+        assertEquals(true, body!!["ok"])
+        assertEquals("agenthub", body["service"])
+        assertEquals(8712L, body["port"])
+    }
+
+    @Test
+    fun toolsListsBatchRoute() {
+        val (status, body) = call("GET", "/tools")
+        assertEquals(200, status)
+        assertEquals(true, body!!["ok"])
+        val paths = Json.asList(body["tools"])!!.map { Json.asObj(it)!!["path"] }
+        assertEquals(
+            listOf("/health", "/status", "/tools", "/openapi", "/dump", "/find", "/action", "/batch", "/shell"),
+            paths
+        )
+    }
+
+    @Test
+    fun statusMergesFakeDevice() {
+        val (status, body) = call("GET", "/status")
+        assertEquals(200, status)
+        assertEquals(true, body!!["accessibilityOn"])
+        assertEquals(1080L, body["screenWidth"])
+        assertEquals("com.example", body["foregroundPackage"])
+        assertEquals(8712L, body["serverPort"]) // fake reports 0 -> dispatcher port wins
+    }
+
+    @Test
+    fun dumpReturnsWindow() {
+        val (status, body) = call("GET", "/dump")
+        assertEquals(200, status)
+        val w = Json.asObj(body!!["window"])!!
+        assertEquals("com.example", w["package"])
+        assertEquals(1, Json.asList(w["nodes"])!!.size)
+    }
+
+    @Test
+    fun tapActionCallsFakeAndReturnsOk() {
+        val (status, body) = call("POST", "/action", """{"action":"tap","x":100,"y":200}""")
+        assertEquals(200, status)
+        assertEquals(true, body!!["ok"])
+        assertEquals("TAP", body["action"])
+        assertEquals(listOf("tap:100.0,200.0"), device.events)
+    }
+
+    @Test
+    fun tapFailureIs200WithOkFalse() {
+        device.tapResult = false
+        val (status, body) = call("POST", "/action", """{"action":"tap","x":1,"y":2}""")
+        assertEquals(200, status)
+        assertEquals(false, body!!["ok"])
+    }
+
+    @Test
+    fun actionAliasesAndFieldNames() {
+        // "click" is an alias for tap; "type" takes the "text" field;
+        // key takes "key"; launch takes "package".
+        call("POST", "/action", """{"action":"click","x":3,"y":4}""")
+        call("POST", "/action", """{"action":"type","text":"hello"}""")
+        call("POST", "/action", """{"action":"key","key":"ENTER"}""")
+        call("POST", "/action", """{"action":"launch","package":"com.example"}""")
+        assertEquals(
+            listOf("tap:3.0,4.0", "type:hello", "key:ENTER", "launch:com.example"),
+            device.events
+        )
+    }
+
+    @Test
+    fun findEndpointUsesFakeTree() {
+        val (status, body) = call(
+            "POST", "/find",
+            """{"query":{"textContains":"sign in","clickableOnly":true}}"""
+        )
+        assertEquals(200, status)
+        assertEquals(true, body!!["ok"])
+        // Button + its label child ("Sign in now", kept via clickable ancestor).
+        assertEquals(2, (body["count"] as Number).toInt())
+    }
+
+    @Test
+    fun unknownPathIs404AndWrongMethod405() {
+        val (status, body) = call("GET", "/nope")
+        assertEquals(404, status)
+        assertEquals(false, body!!["ok"])
+        assertEquals(405, call("POST", "/health").first)
+        assertEquals(405, call("GET", "/action").first)
+    }
+
+    @Test
+    fun badActionBodiesAre400() {
+        assertEquals(400, call("POST", "/action", """{"action":"frobnicate"}""").first)
+        assertEquals(400, call("POST", "/action", """{}""").first) // missing action
+        assertEquals(400, call("POST", "/action", """[]""").first) // not an object
+        assertEquals(400, call("POST", "/batch", """{}""").first) // missing actions array
+        assertTrue(device.events.isEmpty())
+    }
+
+    @Test
+    fun shellEmptyCommandIs400AndNeverExecutes() {
+        assertEquals(400, call("POST", "/shell", """{"command":""}""").first)
+        assertEquals(400, call("POST", "/shell", """{}""").first)
+        assertTrue(shell.calls.isEmpty())
+    }
+
+    @Test
+    fun shellRunsCommandWithDefaults() {
+        val (status, body) = call("POST", "/shell", """{"command":"id"}""")
+        assertEquals(200, status)
+        assertEquals(true, body!!["ok"])
+        assertEquals("uid=2000(shell)\n", body["stdout"])
+        assertEquals(0L, body["exitCode"])
+        assertEquals(listOf(FakeShell.Call("id", 15_000L, "auto")), shell.calls)
+    }
+
+    @Test
+    fun batchRunsActionsInOrder() {
+        val (status, body) = call(
+            "POST", "/batch",
+            """{"actions":[{"action":"tap","x":1,"y":2},{"action":"type","text":"hi"}]}"""
+        )
+        assertEquals(200, status)
+        assertEquals(true, body!!["ok"])
+        assertEquals(listOf("tap:1.0,2.0", "type:hi"), device.events)
+        val results = Json.asList(body!!["results"])!!
+        assertEquals(2, results.size)
+        assertEquals("TAP", Json.asObj(results[0])!!["action"])
+        assertEquals("TYPE_TEXT", Json.asObj(results[1])!!["action"])
+    }
+
+    @Test
+    fun batchStopOnErrorHaltsAfterFailure() {
+        device.tapResult = false
+        val (status, body) = call(
+            "POST", "/batch",
+            """{"stopOnError":true,"actions":[{"action":"tap","x":1,"y":1},{"action":"type","text":"never"}]}"""
+        )
+        assertEquals(200, status)
+        assertEquals(false, body!!["ok"])
+        assertEquals(1, Json.asList(body["results"])!!.size)
+        assertFalse(device.events.any { it.startsWith("type:") })
+    }
+
+    @Test
+    fun noDeviceStillServesHealthAndShellButNotActions() {
+        val d = ActionDispatcher(device = null, shell = shell, context = null, port = 8712)
+        assertEquals(200, d.handle("GET", "/health", emptyMap(), "").first)
+        assertEquals(409, d.handle("GET", "/dump", emptyMap(), "").first)
+        assertEquals(
+            409,
+            d.handle("POST", "/action", emptyMap(), """{"action":"tap","x":1,"y":1}""").first
+        )
+        assertEquals(200, d.handle("POST", "/shell", emptyMap(), """{"command":"id"}""").first)
+    }
+}

@@ -218,7 +218,7 @@ fun matchesQuery(node: UiNode, q: FindQuery, ancestorsClickable: Boolean = false
         q.contentDescContains?.let { if (!d.contains(it, ignoreCase = true)) return false }
     }
     q.resourceId?.let { if (node.resourceId != it) return false }
-    q.resourceIdContains?.let { if (!node.resourceId.contains(it, ignoreCase = true)) return false }
+    q.resourceIdContains?.let { if (!node.resourceId.contains(it)) return false }
     q.classNameContains?.let { if (!node.className.contains(it, ignoreCase = true)) return false }
     return true
 }

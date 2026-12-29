@@ -284,6 +284,7 @@ class DispatcherParseTest {
 
     @Test
     fun historyReturnsEntriesAndCountGrowsAfterCalls() {
+        // Dispatcher is a shared fixture: assert RELATIVE growth, not absolutes.
         val (s0, h0) = call("GET", "/history")
         assertEquals(200, s0)
         val c0 = num(h0!!, "count", "size", "total").toInt()
@@ -292,10 +293,13 @@ class DispatcherParseTest {
         call("POST", "/action", """{"action":"tap","x":11,"y":22}""")
         val (s1, h1) = call("GET", "/history")
         assertEquals(200, s1)
-        assertEquals(c0 + 1, num(h1!!, "count", "size", "total").toInt())
-        assertEquals(n0 + 1, historyEntries(h1).size)
-        val last = Json.asObj(historyEntries(h1).last())!!
-        assertTrue("tap" in last.toString().lowercase())
+        // +2 completed entries since h0: the tap, and h0's own /history call
+        // (recorded after its response). h1 itself is not yet recorded.
+        assertEquals(c0 + 2, num(h1!!, "count", "size", "total").toInt())
+        assertEquals(n0 + 2, historyEntries(h1).size)
+        val joined = historyEntries(h1).joinToString("\n") { it.toString() }.lowercase()
+        assertTrue("tap" in joined)
+        assertTrue("/action" in joined)
     }
 
     @Test

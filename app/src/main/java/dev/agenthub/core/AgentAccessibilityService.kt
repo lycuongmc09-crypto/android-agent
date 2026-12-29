@@ -701,7 +701,7 @@ class AgentAccessibilityService : AccessibilityService(), DeviceFacade {
             val latch = CountDownLatch(1)
             val resultRef = AtomicReference<AccessibilityService.ScreenshotResult?>()
             val failed = AtomicBoolean(false)
-            val callback = object : AccessibilityService.ScreenshotCallback {
+            val callback = object : AccessibilityService.TakeScreenshotCallback {
                 override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
                     resultRef.set(result)
                     latch.countDown()

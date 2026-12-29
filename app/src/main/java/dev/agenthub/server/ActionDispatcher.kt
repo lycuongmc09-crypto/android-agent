@@ -2,6 +2,7 @@ package dev.agenthub.server
 
 import android.content.Context
 import android.content.pm.PackageManager
+import android.os.Build
 import dev.agenthub.core.ActionResult
 import dev.agenthub.core.DeviceFacade
 import dev.agenthub.core.DeviceStatus
@@ -143,6 +144,12 @@ class ActionDispatcher(
                     ?: headers.entries.firstOrNull { it.key.equals(Limits.AUTH_HEADER, ignoreCase = true) }?.value
                     ?: query["token"]
                 if (!tokenEquals(token, supplied)) {
+                    if (p == "/action") {
+                        try {
+                            val a = Json.asStr(Json.asObj(Json.parse(body))?.get("action"))
+                            histAction.set(a?.let { parseActionName(it)?.name } ?: "-")
+                        } catch (t: Throwable) { }
+                    }
                     401 to Json.obj("ok" to false, "error" to "unauthorized", "errorKind" to "bad_request")
                 } else {
                     route(m, p, query, body, startNs, ts)
@@ -615,7 +622,7 @@ class ActionDispatcher(
         )
         val wantQuery = act == RemoteAction.FIND ||
             kind == "CLICK_TEXT" || kind == "CLICK_DESC" || kind == "CLICK_ID" ||
-            kind == "SCROLL_TO_TEXT" || kind == "WAIT_UNTIL"
+            kind == "SCROLL_NODE" || kind == "SCROLL_TO_TEXT" || kind == "WAIT_UNTIL"
         val cmd = RemoteCommand(
             action = act,
             x = absX,
@@ -1016,14 +1023,13 @@ class ActionDispatcher(
                     ))
                 }
             }
-            else -> res(false, "unsupported action: $name")
+            else -> res(false, "unsupported action: $name", errorKind = "unsupported")
         }
     }
 
-    // ── Screenshot (GET /screenshot + SCREENSHOT action) ───────────────
-    // AccessibilityService.takeScreenshot is API 30+. Below that (or with
-    // no running service) this honestly reports 409 instead of faking a
-    // capture. Everything is guarded: any failure -> 409, never 500-hang.
+    // -- Screenshot (GET /screenshot + SCREENSHOT action) --
+    // Captured through DeviceFacade.screenshotBytes(); unavailable
+    // (null/empty/oversized) honestly reports 409, never fake data.
 
     private data class ShotResult(val bytes: ByteArray?, val error: String?)
 
@@ -1031,30 +1037,26 @@ class ActionDispatcher(
         android.util.Base64.encodeToString(bytes, android.util.Base64.NO_WRAP)
 
     private fun captureScreenshot(): ShotResult {
-        val unavailable = "screenshot via accessibility requires API30+ / not available"
-        return try {
-            if (Build.VERSION.SDK_INT < 30) return ShotResult(null, unavailable)
-            val target = device ?: AgentAccessibilityService.instance
-                ?: return ShotResult(null, unavailable)
-            val bytes = try { target.screenshotBytes() } catch (t: Throwable) { null }
-                ?: return ShotResult(null, unavailable)
-            if (bytes.size > Limits.MAX_SCREENSHOT_BYTES) {
-                ShotResult(null, "screenshot too large: ${bytes.size} bytes exceeds limit ${Limits.MAX_SCREENSHOT_BYTES}")
-            } else {
-                ShotResult(bytes, null)
-            }
-        } catch (t: Throwable) {
-            if (t is InterruptedException) Thread.currentThread().interrupt()
-            ShotResult(null, unavailable)
+        val unavailable = "screenshot unavailable (API30+/service)"
+        val d = device ?: return ShotResult(null, unavailable)
+        val bytes = try { d.screenshotBytes() } catch (t: Throwable) { null }
+            ?: return ShotResult(null, unavailable)
+        if (bytes.isEmpty()) return ShotResult(null, unavailable)
+        if (bytes.size > Limits.MAX_SCREENSHOT_BYTES) {
+            return ShotResult(
+                null,
+                "screenshot too large: ${bytes.size} bytes exceeds limit ${Limits.MAX_SCREENSHOT_BYTES}"
+            )
         }
+        return ShotResult(bytes, null)
     }
 
     private fun screenshotResponse(): Pair<Int, String> {
         val shot = captureScreenshot()
         val bytes = shot.bytes
         if (bytes == null) {
-            val msg = shot.error ?: "screenshot via accessibility requires API30+ / not available"
-            return 409 to Json.obj("ok" to false, "error" to msg, "action" to "SCREENSHOT", "errorKind" to "unsupported")
+            val msg = shot.error ?: "screenshot unavailable (API30+/service)"
+            return 409 to Json.obj("ok" to false, "error" to msg, "errorKind" to "unsupported")
         }
         val b64 = encodeBase64(bytes)
         val body = buildString {
@@ -1071,9 +1073,10 @@ class ActionDispatcher(
     // ── POST /shell ────────────────────────────────────────────────────
 
     private fun shellRoute(body: String): Pair<Int, String> {
-        val obj = parseBodyObj(body) ?: return 400 to errorJson("invalid JSON body")
+        histAction.set("SHELL")
+        val obj = parseBodyObj(body) ?: return 400 to errorJson("invalid JSON body", "bad_request")
         val command = (Json.asStr(obj["command"]) ?: Json.asStr(obj["cmd"]) ?: "")
-        if (command.isBlank()) return 400 to errorJson("empty command")
+        if (command.isBlank()) return 400 to errorJson("empty command", "bad_request")
         val timeoutMs = Json.asLong(obj["timeoutMs"], 15_000L).coerceIn(1L, Limits.MAX_SHELL_TIMEOUT_MS)
         val via = Json.asStr(obj["via"]) ?: "auto"
         val startNs = System.nanoTime()
@@ -1081,7 +1084,7 @@ class ActionDispatcher(
             shell.exec(command, timeoutMs, via)
         } catch (t: Throwable) {
             if (t is InterruptedException) Thread.currentThread().interrupt()
-            return 500 to errorJson("shell error: ${t.message ?: t.javaClass.simpleName}")
+            return 500 to errorJson("shell error: ${t.message ?: t.javaClass.simpleName}", "shell_error")
         }
         return 200 to Json.obj(
             "ok" to r.ok,

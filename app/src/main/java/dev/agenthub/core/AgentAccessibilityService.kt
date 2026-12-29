@@ -245,7 +245,7 @@ class AgentAccessibilityService : AccessibilityService(), DeviceFacade {
         synchronized(gestureLock) {
             val latch = CountDownLatch(1)
             val ok = AtomicBoolean(false)
-            val callback = object : GestureDescription.GestureResultCallback() {
+            val callback = object : AccessibilityService.GestureResultCallback() {
                 override fun onCompleted(gestureDescription: GestureDescription?) {
                     ok.set(true)
                     latch.countDown()
@@ -354,7 +354,6 @@ class AgentAccessibilityService : AccessibilityService(), DeviceFacade {
             AccessibilityService.GLOBAL_ACTION_NOTIFICATIONS
         "QUICK_SETTINGS" -> AccessibilityService.GLOBAL_ACTION_QUICK_SETTINGS
         "POWER_DIALOG" -> AccessibilityService.GLOBAL_ACTION_POWER_DIALOG
-        "SPLIT_SCREEN" -> AccessibilityService.GLOBAL_ACTION_SPLIT_SCREEN
         // GLOBAL_ACTION_LOCK_SCREEN requires API 28.
         "LOCK_SCREEN" ->
             if (Build.VERSION.SDK_INT >= 28) AccessibilityService.GLOBAL_ACTION_LOCK_SCREEN else null

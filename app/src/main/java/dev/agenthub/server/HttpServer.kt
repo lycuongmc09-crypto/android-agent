@@ -55,7 +55,7 @@ class HttpServer(
             if (running) return
             val ss = ServerSocket()
             ss.reuseAddress = true
-            ss.bind(InetAddress.getByName("127.0.0.1"), requestedPort, BACKLOG)
+            ss.bind(java.net.InetSocketAddress(InetAddress.getByName("127.0.0.1"), requestedPort), BACKLOG)
             val executor = Executors.newCachedThreadPool(object : ThreadFactory {
                 private var n = 0
                 override fun newThread(r: Runnable): Thread {

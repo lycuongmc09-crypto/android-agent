@@ -411,6 +411,7 @@ class ActionDispatcher(
             "CLICK_TEXT" -> RemoteAction.CLICK_TEXT
             "CLICK_DESC" -> RemoteAction.CLICK_DESC
             "SCROLL_NODE" -> RemoteAction.SCROLL_NODE
+            "BATCH_OPEN", "BATCH_CLOSE" -> RemoteAction.WAIT
             "SCREENSHOT", "SCREENSHOT_PATH" -> RemoteAction.SCREENSHOT_PATH
             // v0.2 actions not (yet) in the frozen enum: placeholder
             // values, the canonical name travels in ParsedCommand.kind.
@@ -429,6 +430,7 @@ class ActionDispatcher(
         val act = parseActionName(raw) ?: return ParsedCommand(null, "unknown action: $raw", raw)
         val n = raw.trim().uppercase().replace('-', '_').replace(Regex("\\s+"), "_")
         val kind = when (n) {
+            "BATCH_OPEN", "BATCH_CLOSE" -> n
             "CLICK_TEXT", "CLICK_DESC", "CLICK_ID", "SCROLL_NODE", "SCROLL_TO_TEXT",
             "PINCH", "DRAG" -> n
             "WAIT_UNTIL", "WAIT_UNTIL_TEXT", "WAIT_UNTIL_PACKAGE" -> "WAIT_UNTIL"
@@ -693,6 +695,8 @@ class ActionDispatcher(
                 if (d == null) noDevice(name) else boolRes(d.globalAction(cmd.globalAction.ifEmpty { cmd.text }), "global")
             "LAUNCH", "PACKAGE" ->
                 if (d == null) noDevice(name) else boolRes(d.launch(cmd.packageName), "launch")
+            "BATCH_OPEN", "BATCH_CLOSE" ->
+                res(true, "use /batch (POST /batch runs actions sequentially)")
             "WAIT" -> {
                 Thread.sleep(cmd.waitMs.coerceIn(0L, 10_000L))
                 res(true)
@@ -952,7 +956,7 @@ class ActionDispatcher(
                 svc.takeScreenshot(
                     Display.DEFAULT_DISPLAY,
                     executor,
-                    object : AccessibilityService.TakeScreenshotCallback() {
+                    object : AccessibilityService.TakeScreenshotCallback {
                         override fun onSuccess(result: AccessibilityService.ScreenshotResult) {
                             try {
                                 val hb = result.hardwareBuffer

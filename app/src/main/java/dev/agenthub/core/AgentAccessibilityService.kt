@@ -431,7 +431,7 @@ class AgentAccessibilityService : AccessibilityService(), DeviceFacade {
         val firstResolved = resolved?.firstOrNull()
         if (firstResolved != null) {
             val component = try {
-                firstResolved.activityInfo?.componentName
+                firstResolved.activityInfo?.name?.let { ComponentName(packageName, it) }
             } catch (_: Exception) {
                 null
             }

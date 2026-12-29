@@ -297,9 +297,12 @@ class DispatcherParseTest {
         // (recorded after its response). h1 itself is not yet recorded.
         assertEquals(c0 + 2, num(h1!!, "count", "size", "total").toInt())
         assertEquals(n0 + 2, historyEntries(h1).size)
-        val joined = historyEntries(h1).joinToString("\n") { it.toString() }.lowercase()
-        assertTrue("tap" in joined)
-        assertTrue("/action" in joined)
+        // Latest-first: newest completed entry is the tap POST /action.
+        val newest = Json.asObj(historyEntries(h1).first())!!
+        assertEquals("/action", pick(newest, "path", "route", "endpoint"))
+        assertEquals("POST", pick(newest, "method"))
+        val second = Json.asObj(historyEntries(h1)[1])!!
+        assertEquals("/history", pick(second, "path", "route", "endpoint"))
     }
 
     @Test

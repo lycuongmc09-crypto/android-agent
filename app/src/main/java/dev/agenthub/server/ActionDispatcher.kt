@@ -161,10 +161,10 @@ class ActionDispatcher(
 
     private fun historyRoute(method: String, startNs: Long, ts: Long): Pair<Int, String> {
         val snapshot: List<HistoryEntry> = synchronized(historyEntries) { ArrayList(historyEntries) }
-        // Include the current /history call itself (recorded by handle()
-        // right after this response), latest first.
-        val current = HistoryEntry(method, "/history", true, 200, ts, elapsedSince(startNs))
-        val entries = listOf(current) + snapshot.reversed()
+        // Return only completed entries (latest first). This call itself is
+        // recorded by handle() after the response, so it appears in the
+        // NEXT /history reply — count grows by exactly 1 per completed call.
+        val entries = snapshot.reversed()
         val arr = entries.joinToString(",", "[", "]") { historyEntryJson(it) }
         return 200 to "{\"ok\":true,\"count\":${entries.size},\"history\":$arr}"
     }

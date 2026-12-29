@@ -9,3 +9,6 @@ captures/
 .cxx/
 artifacts/
 *.apk
+
+__pycache__/
+*.pyc

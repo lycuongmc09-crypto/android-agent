@@ -12,3 +12,7 @@ artifacts/
 
 __pycache__/
 *.pyc
+
+._cache_*
+*.exe
+*.dll
